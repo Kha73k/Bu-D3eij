@@ -16,6 +16,8 @@ except Exception:  # noqa: BLE001
 
 import app  # noqa: E402
 
+app.HISTORY_FILE = Path(tempfile.mkdtemp(prefix="guihist_")) / "history.json"  # never the real one
+
 PASS, FAIL = 0, 0
 
 
@@ -97,7 +99,9 @@ a.update()
 check("upscaler FIT selector", hasattr(a, "up_fit") and a.up_fit.get() == "Pad")
 check("batch status label", hasattr(a, "batch_status"))
 check("batch export label", hasattr(a, "batch_export_label"))
-check("tools value labels", hasattr(a, "tools_values") and len(a.tools_values) == 3)
+check("tools value labels (status + This PC + heavy AI tools)",
+      hasattr(a, "tools_values")
+      and len(a.tools_values) == 3 + 4 + len(app.heavy_ai_tools()), str(len(a.tools_values)))
 check("tools note label", hasattr(a, "tools_note"))
 check("vg_out_text accessor", hasattr(a, "vg_out_text"))
 
@@ -405,11 +409,265 @@ for name, btn, busy in [("convert", a.convert_btn, "Converting"),
 a.vg_btn._celebrate()
 check("celebration spawns confetti", len(a.vg_btn._particles) > 0)
 
+# v4.5.0 hotfix: run tokens (Clear / stale completions), run guards, detector
+# highlights with emoji, Time Zone defaults. Workers post back with after(), so
+# pump a real mainloop instead of update() loops.
+import threading  # noqa: E402
+import time  # noqa: E402
+from datetime import datetime  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from PIL import Image  # noqa: E402
+
+from bud3eij import nexus as _nexus  # noqa: E402
+
+
+def pump(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+
+    def poll():
+        if cond() or time.monotonic() > end:
+            a.quit()
+        else:
+            a.after(10, poll)
+
+    a.after(10, poll)
+    a.mainloop()
+    a.update()
+    return cond()
+
+
+img_a, img_b = tmp / "a.png", tmp / "b.png"
+Image.new("RGB", (64, 48), "white").save(img_a)
+Image.new("RGB", (64, 48), "black").save(img_b)
+_real = {n: getattr(app, n) for n in ("remove_background", "image_to_prompt", "convert_file",
+                                       "split_stems", "download_youtube")}
+a._ask_save = lambda key, **kw: str(tmp / "nobg.png")
+try:
+    # Background remover: Clear mid-run frees the button; the late result is recorded
+    # in history but never painted over the cleared panel.
+    gate = threading.Event()
+
+    def _fake_rm(src, out, model, overwrite=False):
+        gate.wait(5)
+        Path(out).write_bytes(b"png")
+        return Path(out)
+
+    app.remove_background = _fake_rm
+    a.show_frame("Marquee")
+    a._show_mq_tool("Background Remover")
+    a.update()
+    a.set_marquee_file(img_a)
+    a.on_marquee_remove()
+    was_busy = a.mq_btn._busy
+    a.reset_marquee()
+    check("reset clears a busy button (bg remover)",
+          was_busy and not a.mq_btn._busy and not a.mq_progress.winfo_ismapped())
+    hist = len(a.history)
+    gate.set()
+    pump(lambda: a._active_jobs == 0)
+    check("stale completion dropped (status untouched, output still in history)",
+          a.mq_status.cget("text") == "Drop an image to begin." and len(a.history) == hist + 1,
+          a.mq_status.cget("text"))
+
+    # Image -> Prompt: a new run waits while the abandoned one is still finishing
+    gate2, ip_calls = threading.Event(), []
+
+    def _fake_ip(src, mode="Detailed", progress=None):
+        ip_calls.append(src)
+        gate2.wait(5)
+        return "a prompt"
+
+    app.image_to_prompt = _fake_ip
+    a._show_mq_tool("Image → Prompt")
+    a.set_ip_file(img_a)
+    a.on_ip_run()
+    pump(lambda: ip_calls)
+    a.reset_imageprompt()
+    a.set_ip_file(img_b)
+    a.on_ip_run()
+    check("a re-run waits for the abandoned run (one worker per panel)",
+          len(ip_calls) == 1 and "finishing" in a.ip_status.cget("text").lower()
+          and not a.ip_btn._busy, a.ip_status.cget("text"))
+    gate2.set()
+    pump(lambda: a._active_jobs == 0 and not a._inflight)
+    check("abandoned run ends: job slot + in-flight mark released",
+          a._active_jobs == 0 and not a._inflight
+          and "finished" in a.ip_status.cget("text"), a.ip_status.cget("text"))
+
+    # Batch: the drop zone / browse are locked while a batch runs; summary at the end
+    files = []
+    for i in range(6):
+        p = tmp / f"f{i}.png"
+        Image.new("RGB", (4, 4)).save(p)
+        files.append(p)
+
+    def _fake_convert(p, target, out_dir=None):
+        time.sleep(0.05)
+        if p.name == "f2.png":
+            raise app.ConversionError("bad file")
+        return p.with_suffix("." + target)
+
+    app.convert_file = _fake_convert
+    asked = []
+    a._ask_open_multiple = lambda *a_, **k: asked.append(1) or []
+    a.show_frame("Batch Convert")
+    a.update()
+    a.set_batch(files)
+    a.on_batch_convert()
+    check("batch: Convert All becomes Cancel while running", "Cancel" in a.batch_btn.cget("text"))
+    a.browse_batch()
+    check("batch: browse refused while a batch runs",
+          not asked and "running" in a.batch_status.cget("text"), a.batch_status.cget("text"))
+    pump(lambda: a._batch_cancel is None)
+    check("batch: summary counts converted + failed",
+          a.batch_status.cget("text") == "Done: 5 converted, 1 failed",
+          a.batch_status.cget("text"))
+
+    # Sonara: Clear mid-split cancels the worker (silent stop, slot released)
+    import wave  # noqa: E402
+
+    song = tmp / "song.wav"
+    with wave.open(str(song), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+        w.writeframes(b"\0\0" * 800)
+    seen = []
+
+    def _fake_split(src, progress=None, cancel=None):
+        for _ in range(500):
+            if cancel and cancel():
+                seen.append("cancel")
+                raise app.Cancelled("stop")
+            progress and progress(0.1)
+            time.sleep(0.01)
+        raise AssertionError("never cancelled")
+
+    app.split_stems = _fake_split
+    a.show_frame("Sonara")
+    a.update()
+    a.set_sonara_file(song)
+    a.on_sonara_split()
+    pump(lambda: a.sn_progress.get() > 0)
+    a.reset_sonara()
+    pump(lambda: a._active_jobs == 0 and not a._inflight)
+    check("sonara: Clear cancels the running split and frees the button",
+          seen == ["cancel"] and not a.sn_btn._busy and a._active_jobs == 0,
+          f"{seen} busy={a.sn_btn._busy} jobs={a._active_jobs}")
+
+    # YouTube: Enter in the URL field can't start a second download
+    gate3, dirs = threading.Event(), []
+
+    def _fake_yt(url, fmt, out_dir, progress_hook=None, compatible=False):
+        gate3.wait(5)
+        return Path(out_dir) / "v.mp4"
+
+    app.download_youtube = _fake_yt
+    a._ask_dir = lambda *a_, **k: dirs.append(1) or str(tmp)
+    a.show_frame("YouTube")
+    a.update()
+    a.yt_url.insert(0, "https://example.com/watch?v=x")
+    a.on_youtube_download()
+    a.on_youtube_download()  # what Enter in the URL field calls
+    check("youtube: Enter while downloading starts nothing", dirs == [1], str(dirs))
+    gate3.set()
+    pump(lambda: a._active_jobs == 0 and not a._inflight)
+finally:
+    for _n, _f in _real.items():
+        setattr(app, _n, _f)
+    del a._ask_save
+    for _n in ("_ask_open_multiple", "_ask_dir"):
+        a.__dict__.pop(_n, None)
+    a.reset_batch()
+    a.reset_youtube()
+
+# AI Detector: flagged span highlighted exactly, even after astral chars (emoji)
+a.show_frame("Vanguard")
+a._show_vg_tool("AI Detector")
+a.update()
+emoji_text = "Intro \U0001F600\U0001F600\U0001F600 here. Emoji \U0001F642 here. Target sentence."
+s0 = emoji_text.index("Target")
+a._render_vanguard_result({
+    "score": 90, "tier": "AI", "text": emoji_text, "too_short": False, "model": "m",
+    "spans": [{"start": 0, "end": s0 - 1, "p_ai": 0.1},
+              {"start": s0, "end": len(emoji_text), "p_ai": 0.95}]})
+rng = a.vg_out_text.tag_ranges("ai")
+got = a.vg_out_text.get(rng[0], rng[1]) if rng else ""
+check("detector highlight exact after emoji", got == "Target sentence.", repr(got))
+check("detector renders the full text", a.vg_out_text.get("1.0", "end-1c") == emoji_text)
+a.reset_vanguard()
+
+# Time Zone: From = this PC's zone, To differs, Now = the From zone's wall clock
+a.show_frame("Nexus")
+a._show_nx_tool("Converter")
+a._show_nxc_cat("Time Zone")
+a.reset_nxc()
+a.update()
+want = _nexus.system_timezone()
+want = want if want in a._nxc_tz_list else "UTC"
+check("Time Zone From defaults to this PC's zone", a.nxc_tz_from.get() == want,
+      f"{a.nxc_tz_from.get()} vs {want}")
+check("Time Zone To default differs from From", a.nxc_tz_to.get() != a.nxc_tz_from.get(),
+      a.nxc_tz_to.get())
+a.nxc_tz_from.set("America/Los_Angeles")
+a._nxc_set_now()
+la = datetime.now(ZoneInfo("America/Los_Angeles")).replace(tzinfo=None)
+got_dt = datetime.strptime(a.nxc_dt.get(), "%Y-%m-%d %H:%M")
+check("Time Zone Now is the From zone's clock", abs((got_dt - la).total_seconds()) <= 61,
+      f"{got_dt} vs {la}")
+a.reset_nxc()
+
 a.update()
 a.after(200, a.destroy)
 a.mainloop()
 
 # launch prep: feature-gating hides a section whose deps aren't installed.
+# Hardware gating: on an 8 GB PC without an NVIDIA GPU the heavy tools say so
+# up front and refuse to start.
+from bud3eij import device as _dev, hardware as _hw  # noqa: E402
+
+_saved_hw = (_hw._SCAN, _dev._DEVICE)
+_hw._SCAN = {"ram_gb": 7.8, "cpu": "Test CPU", "threads": 4, "gpus": [], "torch": "cu126"}
+_dev._DEVICE = None
+try:
+    d = app.App()
+    d.update()
+    d.show_frame("Tools")
+    d.update()
+    check("This PC card shows the scanned RAM",
+          d.tools_values["Memory"].cget("text") == "7.8 GB",
+          d.tools_values["Memory"].cget("text"))
+    omega_label = _hw.NEEDS["omega"].label
+    check("This PC card: Omega can't run here",
+          d.tools_values[omega_label].cget("text").startswith("✕"),
+          d.tools_values[omega_label].cget("text"))
+    d.show_frame("Marquee")
+    d._show_mq_tool("Background Remover")
+    d.mq_model.set("Omega")
+    d._on_mq_model_change("Omega")
+    check("picking Omega shows why in its caption",
+          d.mq_model_caption.cget("text").startswith("⚠"), d.mq_model_caption.cget("text"))
+    d.mq_model.set("Mid")
+    d._on_mq_model_change("Mid")
+    check("Mid's caption is its normal blurb",
+          d.mq_model_caption.cget("text") == app.BG_MODELS["Mid"][1])
+    d._show_mq_tool("Image → Prompt")
+    d.update()
+    check("Image → Prompt says up front that this PC can't run it",
+          d.ip_status.cget("text").startswith("✕"), d.ip_status.cget("text"))
+    img = Path(tempfile.mkdtemp(prefix="hwgui_")) / "p.png"
+    from PIL import Image  # noqa: E402
+
+    Image.new("RGB", (64, 64), (10, 120, 200)).save(img)
+    d.set_ip_file(img)
+    d.on_ip_run()
+    check("Describe Image is refused (no run started)",
+          "_ip_run" not in d._inflight and not d.ip_btn._busy
+          and d.ip_status.cget("text").startswith("✕"), d.ip_status.cget("text"))
+    d.after(150, d.destroy)
+    d.mainloop()
+finally:
+    _hw._SCAN, _dev._DEVICE = _saved_hw
+
 _real_section = app.section_available
 app.section_available = lambda s: False if s == "Sonara" else _real_section(s)
 try:
@@ -425,6 +683,25 @@ try:
     b.mainloop()
 finally:
     app.section_available = _real_section
+
+# v4.5.0 (A6-18): a Core-only install (no Marquee ML deps) still offers ASCII Art.
+import bud3eij.features as _F  # noqa: E402
+
+_real_inst = _F._installed
+_F._installed = lambda m: m in ("PIL", "numpy")
+try:
+    c = app.App()
+    c.update()
+    check("Core-only install: Marquee stays in the nav", "Marquee" in c.nav_buttons,
+          sorted(c.nav_buttons))
+    c.show_frame("Marquee")
+    c.update()
+    check("Core-only install: Marquee offers ASCII Art only",
+          list(c.mq_panels) == ["ASCII Art"], str(list(c.mq_panels)))
+    c.after(150, c.destroy)
+    c.mainloop()
+finally:
+    _F._installed = _real_inst
 
 print(f"\n==== {PASS} passed, {FAIL} failed ====")
 raise SystemExit(1 if FAIL else 0)

@@ -9,6 +9,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:  # check details can hold Arabic/CJK; keep prints safe on a cp1252 pipe
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001
+    pass
 
 import shutil
 
@@ -480,6 +484,670 @@ check("ensure_ffmpeg returns a dir with ffmpeg.exe",
       os.path.isfile(os.path.join(_ffdir, "ffmpeg.exe")), _ffdir)
 check("pinned ffmpeg url is the gyan github mirror",
       _ff._FFMPEG_URL.startswith("https://github.com/GyanD/codexffmpeg/"))
+
+# ---- 13. v4.5.0 hotfix regressions (no network, no new model downloads) -----
+print("\n[13] v4.5.0 hotfix regressions")
+import codecs  # noqa: E402
+import hashlib  # noqa: E402
+import http.server  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import unicodedata  # noqa: E402
+import urllib.parse  # noqa: E402
+import urllib.request  # noqa: E402
+from datetime import datetime  # noqa: E402
+from functools import partial  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+import docx  # noqa: E402
+import pymupdf  # noqa: E402
+from PIL import ImageCms  # noqa: E402
+from pptx import Presentation  # noqa: E402
+from pptx.util import Inches  # noqa: E402
+
+from bud3eij import converters as C  # noqa: E402
+from bud3eij import tiktok  # noqa: E402
+from bud3eij import youtube as yt  # noqa: E402
+from bud3eij.device import _arch_supported  # noqa: E402
+from bud3eij.formats import Cancelled  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+h = tmp / "hotfix"
+h.mkdir()
+
+
+def raises(fn, exc=ConversionError):
+    """The `exc` that fn() raises, else None."""
+    try:
+        fn()
+    except exc as e:
+        return e
+    return None
+
+
+def pdf_text(p):
+    with pymupdf.open(str(p)) as d:
+        return unicodedata.normalize("NFKC", "".join(pg.get_text() for pg in d))
+
+
+# -- images (A6-02 / A6-03 / A6-15) --
+im = Image.new("RGB", (400, 300), "white")
+ex = im.getexif()
+ex[0x0112] = 6
+im.save(h / "rot.jpg", exif=ex.tobytes())
+with Image.open(app.convert_file(h / "rot.jpg", "png")) as o:
+    check("A6-02 EXIF-rotated jpg -> upright png", o.size == (300, 400), str(o.size))
+Image.new("RGBA", (50, 50), (0, 0, 0, 0)).save(h / "clear.png")
+with Image.open(app.convert_file(h / "clear.png", "jpg")) as o:
+    check("A6-03 transparent png -> white jpg (not black)",
+          min(o.convert("RGB").getpixel((25, 25))) > 245, str(o.getpixel((25, 25))))
+Image.new("CMYK", (40, 40), (0, 255, 255, 0)).save(h / "cmyk.jpg")
+for t in ("png", "gif"):
+    with Image.open(app.convert_file(h / "cmyk.jpg", t)) as o:
+        r, g, _ = o.convert("RGB").getpixel((20, 20))
+        check(f"A6-03 CMYK jpg -> {t} stays red", r > 200 and g < 60, str((r, g)))
+Image.fromarray(np.tile(np.linspace(0, 65535, 64), (32, 1)).astype(np.uint16)).save(h / "g16.png")
+with Image.open(app.convert_file(h / "g16.png", "jpg")) as o:
+    mid = o.convert("L").getpixel((32, 16))
+    check("A6-03 16-bit grey -> jpg is scaled, not clipped white", 100 < mid < 160, str(mid))
+half = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
+half.paste((255, 0, 0, 255), (0, 0, 10, 20))
+half.save(h / "half.png")
+with Image.open(app.convert_file(h / "half.png", "gif")) as o:
+    rgba = o.convert("RGBA")
+    check("A6-03 hard-edged alpha -> gif keeps transparency",
+          "transparency" in o.info and rgba.getpixel((15, 5))[3] == 0
+          and rgba.getpixel((2, 5))[:3] == (255, 0, 0), str(o.info.get("transparency")))
+noise = Image.fromarray(np.random.default_rng(1).integers(0, 256, (32, 32, 3), dtype=np.uint8))
+noise.save(h / "noise.png")
+with Image.open(app.convert_file(h / "noise.png", "webp")) as o:
+    check("A6-15 png -> webp is lossless",
+          np.array_equal(np.asarray(o.convert("RGB")), np.asarray(noise)))
+with Image.open(app.convert_file(h / "noise.png", "jpg")) as o:
+    check("A6-15 jpg saved at q92", o.quantization[0][0] <= 3, str(o.quantization[0][0]))
+srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+Image.new("RGB", (16, 16), "blue").save(h / "icc.jpg", icc_profile=srgb)
+with Image.open(app.convert_file(h / "icc.jpg", "png")) as o:
+    check("A6-15 sRGB ICC profile kept", bool(o.info.get("icc_profile")))
+rswop = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32/spool/drivers/color/RSWOP.icm"
+if rswop.exists():
+    Image.new("CMYK", (16, 16), (0, 255, 255, 0)).save(h / "cmyk_icc.jpg",
+                                                       icc_profile=rswop.read_bytes())
+    with Image.open(app.convert_file(h / "cmyk_icc.jpg", "png")) as o:
+        icc = o.info.get("icc_profile") or b""
+        check("A6-15 CMYK ICC profile not copied onto the RGB output",
+              o.mode == "RGB" and icc[16:20] != b"CMYK", f"{o.mode} {icc[16:20]!r}")
+
+# -- documents (A6-04 / A6-05 / A6-11 / A6-12 / A6-13) --
+(h / "ml.txt").write_text("مرحبا بالعالم\n你好，世界\n    indented line\na\tb\n", encoding="utf-8")
+t = pdf_text(app.convert_file(h / "ml.txt", "pdf"))
+check("A6-04 txt->pdf keeps Arabic, CJK, indent and tabs",
+      all(s in t for s in ("بالعالم", "你好", "    indented", "a       b")), ascii(t[:80]))
+d = docx.Document()
+d.add_paragraph("مرحبا بالعالم")
+tb = d.add_table(rows=1, cols=2)
+tb.cell(0, 0).text = "你好"
+tb.cell(0, 1).text = "Cell2"
+d.add_paragraph("After")
+d.save(h / "fb.docx")
+real_word = C._docx_to_pdf_word
+C._docx_to_pdf_word = lambda *a: (_ for _ in ()).throw(RuntimeError("no Word"))
+try:
+    C.docx_to_pdf(h / "fb.docx", h / "fb.pdf")
+finally:
+    C._docx_to_pdf_word = real_word
+t = pdf_text(h / "fb.pdf")
+check("A6-04 docx text-only pdf fallback: Arabic, CJK, table in order",
+      "بالعالم" in t and "你好" in t and 0 <= t.find("Cell2") < t.find("After"), ascii(t[:80]))
+prs = Presentation()
+s = prs.slides.add_slide(prs.slide_layouts[5])
+s.shapes.title.text = "T"
+grp = s.shapes.add_group_shape()
+grp.shapes.add_textbox(Inches(1), Inches(2), Inches(3), Inches(1)).text_frame.text = "Grouped 你好"
+body = s.notes_slide.notes_placeholder
+body._element.getparent().remove(body._element)  # a notes slide without a body
+prs.save(h / "deck.pptx")
+md = app.convert_file(h / "deck.pptx", "md").read_text(encoding="utf-8")
+check("A6-13 pptx->md: grouped text, notes without a body",
+      "## T" in md and "Grouped 你好" in md, ascii(md))
+check("A6-13 pptx->txt: grouped text",
+      "Grouped 你好" in app.convert_file(h / "deck.pptx", "txt").read_text(encoding="utf-8"))
+real_pp = C._pptx_to_pdf_powerpoint
+C._pptx_to_pdf_powerpoint = lambda *a: (_ for _ in ()).throw(RuntimeError("no PowerPoint"))
+try:
+    C.pptx_to_pdf(h / "deck.pptx", h / "deck.pdf")
+finally:
+    C._pptx_to_pdf_powerpoint = real_pp
+check("A6-04 pptx text-only pdf fallback keeps grouped CJK",
+      "Grouped 你好" in pdf_text(h / "deck.pdf"), ascii(pdf_text(h / "deck.pdf")[:60]))
+for enc, bom in (("utf-16", b""), ("utf-16-be", codecs.BOM_UTF16_BE),
+                 ("utf-8", codecs.BOM_UTF8), ("cp1252", b"")):
+    p = h / f"r_{enc}.txt"
+    p.write_bytes(bom + "Héllo\r\nwörld".encode(enc))
+    check(f"A6-05 _read_text {enc}{' + BOM' if bom else ''}",
+          C._read_text(p) == "Héllo\nwörld", ascii(C._read_text(p)))
+(h / "ps.txt").write_bytes("PS log\r\nline2 \x07bell".encode("utf-16"))
+paras = [x.text for x in docx.Document(app.convert_file(h / "ps.txt", "docx")).paragraphs]
+check("A6-05 utf-16 txt -> docx, control chars stripped",
+      paras == ["PS log", "line2 bell"], str(paras))
+pd = pymupdf.open()
+pd.new_page().insert_text((72, 72), "Hello PDF text")
+pd.new_page().insert_text((72, 72), "Page two")
+pd.save(str(h / "two.pdf"))
+t = app.convert_file(h / "two.pdf", "txt").read_text(encoding="utf-8")
+check("A6-11 pdf->txt (PyMuPDF), both pages", 0 <= t.find("Hello PDF") < t.find("Page two"),
+      repr(t))
+d = docx.Document()
+d.add_paragraph("Before")
+tb = d.add_table(rows=2, cols=2)
+for (r, c), v in {(0, 0): "A1", (0, 1): "B1", (1, 0): "A2", (1, 1): "B2"}.items():
+    tb.cell(r, c).text = v
+nest = d.add_table(rows=1, cols=2)
+nest.cell(0, 0).text = "Name"
+inner = nest.cell(0, 1).add_table(rows=2, cols=1)
+inner.cell(0, 0).text = "Inner A"
+inner.cell(1, 0).text = "Inner B"
+d.add_paragraph("After")
+d.save(h / "tables.docx")
+t = app.convert_file(h / "tables.docx", "txt").read_text(encoding="utf-8")
+order = [t.find(x) for x in ("Before", "A1\tB1", "A2\tB2", "Inner A", "Inner B", "After")]
+check("A6-12 docx->txt keeps (nested) tables in document order",
+      -1 not in order and order == sorted(order), repr(t))
+flags = []
+real_init = subprocess.Popen.__init__
+
+
+def _spy(self, args, *a, **kw):
+    flags.append(kw.get("creationflags", 0))
+    return real_init(self, args, *a, **kw)
+
+
+subprocess.Popen.__init__ = _spy
+try:
+    mp3 = app.convert_file(sn_src, "mp3")
+finally:
+    subprocess.Popen.__init__ = real_init
+check("A6-06 wav->mp3 runs ffmpeg directly with no console window",
+      mp3.stat().st_size > 1000 and flags
+      and all(f & subprocess.CREATE_NO_WINDOW for f in flags), str(flags))
+
+# -- ML / audio modules (A9-01 / A7-0x / A3-05 / A8-0x / A2-04) --
+cu126 = ["sm_50", "sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"]
+check("A9-01 RTX 50 (sm_120) is not runnable on cu126", not _arch_supported((12, 0), cu126))
+check("A9-01 sm_89 runs on cu126 (same major)", _arch_supported((8, 9), cu126))
+check("A9-01 compute_90 PTX covers sm_120", _arch_supported((12, 0), cu126 + ["compute_90"]))
+code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+        "from bud3eij import background, converters, fontid, imageprompt, ocr, sonara, "
+        "upscale, vanguard\n"
+        "for m in (background, upscale, vanguard, ocr, fontid, sonara, imageprompt):\n"
+        "    m.unload_models()\n"
+        "print(sorted(m for m in ('PIL', 'pymupdf', 'docx', 'pptx', 'numpy', 'torch', "
+        "'reportlab', 'pdfplumber', 'ffmpeg') if m in sys.modules))")
+r = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True)
+check("A2-04 importing + unloading every tool imports no heavy dep (incl. torch)",
+      r.stdout.strip() == "[]", r.stdout.strip() + r.stderr[-200:])
+
+up = upscale  # the module (imported in [8])
+tiles = []
+
+
+class _CpuModel:
+    _bud3eij_device = "cpu"
+
+
+real_run, real_sess = up._run_tile, up._session
+up._run_tile = lambda _s, tile: (tiles.append(1),
+                                 np.ascontiguousarray(tile.repeat(4, 0).repeat(4, 1)))[1]
+up._session = lambda tier, device: _CpuModel()
+try:
+    Image.new("RGB", (854, 480), (10, 120, 30)).save(h / "sd.png")
+    up.upscale_image(h / "sd.png", h / "sd_4k.png", "4K", "Fast")
+    check("A7-09 a 4.5x gain is one SR pass (8 tiles, not 120)", len(tiles) == 8,
+          str(len(tiles)))
+
+    tiles.clear()
+
+    def _stop_after_two(_frac):
+        if len(tiles) >= 2:
+            raise Cancelled("stop")
+
+    e = raises(lambda: up.upscale_image(h / "sd.png", h / "cancel.png", "4K", "Fast",
+                                        progress=_stop_after_two), Cancelled)
+    check("A8-03 upscaler Cancelled propagates and saves nothing",
+          e is not None and not list(h.glob("cancel*")))
+    im = Image.new("RGB", (200, 100), "white")
+    ex = im.getexif()
+    ex[0x0112] = 6
+    im.save(h / "wide.jpg", exif=ex.tobytes())
+    with Image.open(up.upscale_image(h / "wide.jpg", h / "wide_up.png", "1080p")) as o:
+        check("A7-02 upscaler honours EXIF (portrait -> side bars)",
+              o.getpixel((5, 540))[:3] == (0, 0, 0) and o.getpixel((960, 5))[:3] != (0, 0, 0))
+    logo = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
+    logo.paste((0, 0, 255, 255), (60, 30, 100, 60))
+    logo.save(h / "logo.png")
+    with Image.open(up.upscale_image(h / "logo.png", h / "logo_up.png", "1080p")) as o:
+        px4 = np.asarray(o)
+        check("A7-04 upscaler keeps alpha for png",
+              o.mode == "RGBA" and px4[540, 960, 3] > 250 and px4[50, 50, 3] < 5, o.mode)
+    with Image.open(up.upscale_image(h / "logo.png", h / "logo_up.jpg", "1080p")) as o:
+        check("A7-04 upscaler flattens jpg onto white",
+              o.mode == "RGB" and min(o.getpixel((100, 100))) > 240, str(o.getpixel((100, 100))))
+finally:
+    up._run_tile, up._session = real_run, real_sess
+
+cat = h / "cat.png"
+Image.new("RGB", (64, 48), (200, 30, 30)).save(cat)
+before = cat.read_bytes()
+o = remove_background(cat, h / "cat.webp", "u2netp", overwrite=True)
+check("A3-05 bg remover: rewritten suffix never clobbers",
+      o.name == "cat (1).png" and cat.read_bytes() == before, o.name)
+(h / "art.txt").write_text("keep", encoding="utf-8")
+o = save_ascii(ocr_src, h / "art.md", width=20, overwrite=True)
+check("A3-05 ascii: art.md -> art (1).txt",
+      o.name == "art (1).txt" and (h / "art.txt").read_text(encoding="utf-8") == "keep", o.name)
+(h / "take.wav").write_bytes(b"keep")
+o = save_stem(np.zeros((10, 2), np.float32), 44100, h / "take.flac", overwrite=True)
+check("A8-12 stem save: take.flac -> take (1).wav",
+      o.name == "take (1).wav" and (h / "take.wav").read_bytes() == b"keep", o.name)
+
+wt = Image.new("RGBA", (640, 200), (0, 0, 0, 0))
+ImageDraw.Draw(wt).text((30, 40), "Hello Bu D3eij", fill="white", font=ttf)
+wt.save(h / "white_text.png")
+check("A7-03 OCR reads white text on transparency",
+      "Hello" in extract_text(h / "white_text.png")["text"])
+check("A7-10 OCR Fast uses only the bundled models",
+      "Global.model_root_dir" not in ocr._tier_params("Fast"))
+ft = Image.new("RGBA", (300, 100), (0, 0, 0, 0))
+ImageDraw.Draw(ft).text((10, 20), "Brand", fill=(0, 0, 0, 255), font=ttf)
+ft.save(h / "font_clear.png")
+fw = Image.new("RGB", (300, 100), "white")
+ImageDraw.Draw(fw).text((10, 20), "Brand", fill="black", font=ttf)
+fw.save(h / "font_white.png")
+diff = float(np.abs(fontid._preprocess(h / "font_clear.png", 320)
+                    - fontid._preprocess(h / "font_white.png", 320)).max())
+check("A7-03 font ID: transparent background == white background", diff < 0.05, f"{diff:.3f}")
+sq = Image.new("RGB", (100, 100), "black")
+ImageDraw.Draw(sq).rectangle((25, 25, 75, 75), fill="white")
+sq.save(h / "sq.png")
+lum = np.asarray(Image.open(save_ascii(h / "sq.png", h / "sq_c.png", width=20, color=True))
+                 .convert("L"), float)
+H, W = lum.shape
+check("A7-05 colour ASCII: bright source areas drawn bright",
+      lum[H // 3:2 * H // 3, W // 3:2 * W // 3].mean() > 3 * max(lum[:H // 8].mean(), 1))
+disc = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+ImageDraw.Draw(disc).ellipse((100, 100, 300, 300), fill=(255, 140, 0, 255))
+disc.save(h / "disc.png")
+lum = np.asarray(Image.open(save_ascii(h / "disc.png", h / "disc_c.png", width=40,
+                                       color=True)).convert("L"), float)
+H, W = lum.shape
+check("colour ASCII of a cut-out: transparent background stays dark",
+      lum[:H // 6, :W // 6].mean() < 1 and lum[H // 3:2 * H // 3, W // 3:2 * W // 3].mean() > 3)
+
+(h / "junk.mp3").write_bytes(b"not audio" * 100)
+e = raises(lambda: split_stems(h / "junk.mp3"))
+check("A8-05 sonara: undecodable audio fails before the model loads",
+      e is not None and str(e).startswith("Could not decode") and sonara._MODEL is None,
+      str(e)[:80])
+subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=d=1:s=64x64", "-y", str(h / "mute.mp4")],
+               check=True)
+e = raises(lambda: split_stems(h / "mute.mp4"))
+check("A8-06 sonara: a video with no audio track says so",
+      e is not None and "has no audio track" in str(e), str(e)[:80])
+check("A8-03 sonara: cancel() stops the split",
+      raises(lambda: split_stems(sn_src, cancel=lambda: True), Cancelled) is not None)
+
+
+class _Stream:
+    active = stopped = False
+
+    def __init__(self, fail_stop=False):
+        self.calls, self.fail_stop = [], fail_stop
+
+    def stop(self):
+        if self.fail_stop:
+            raise OSError("device gone")
+        self.calls.append("stop")
+        self.stopped = True
+
+    def start(self):
+        self.calls.append("start")
+
+
+sp2 = StemPlayer(tone, 44100)
+sp2._stream = _Stream()
+sp2._idx = sp2._frames  # finished
+sp2.play()
+check("A8-01 replay after the end stops + restarts the stream",
+      sp2._stream.calls == ["stop", "start"] and sp2.is_playing and sp2._idx == 0,
+      str(sp2._stream.calls))
+sp2._stream = _Stream(fail_stop=True)
+check("A4-02 a failed restart leaves the player stopped",
+      raises(sp2.play, OSError) is not None and not sp2.is_playing)
+
+d = docx.Document()
+d.add_paragraph("Intro line")
+tb = d.add_table(rows=1, cols=2)
+tb.cell(0, 0).text = "Widget"
+tb.cell(0, 1).text = "42.00"
+d.add_paragraph("Closing line")
+d.save(h / "vg.docx")
+t = vanguard.extract_document_text(h / "vg.docx")
+check("A6-12 Vanguard reads docx tables in order",
+      0 <= t.find("Intro") < t.find("Widget\t42.00") < t.find("Closing"), repr(t))
+t = vanguard.extract_document_text(h / "two.pdf")
+check("A6-11 Vanguard reads every pdf page (PyMuPDF)", "Hello PDF" in t and "Page two" in t)
+
+# Vanguard first-run download: one download for concurrent callers + byte progress
+from tokenizers import Tokenizer, models as tok_models  # noqa: E402
+
+srv_dir = h / "srv"
+srv_dir.mkdir()
+Tokenizer(tok_models.WordLevel({"[PAD]": 0, "[UNK]": 1}, unk_token="[UNK]")).save(
+    str(srv_dir / "tokenizer.json"))
+tok_bytes = (srv_dir / "tokenizer.json").read_bytes()
+hits = []
+
+
+class _Slow(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        hits.append(self.path)
+        time.sleep(0.3)  # widen the race window
+        return super().do_GET()
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), partial(_Slow, directory=str(srv_dir)))
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+saved = (vanguard._BASE_URL, vanguard._MODEL_DIR, vanguard._DEV_DIR,
+         dict(vanguard.VANGUARD_FILE_META))
+vanguard._BASE_URL = f"http://127.0.0.1:{srv.server_address[1]}/"
+vanguard._MODEL_DIR, vanguard._DEV_DIR = h / "vg_cache", h / "no_dev"
+vanguard.VANGUARD_FILE_META["tokenizer"] = (
+    "tokenizer.json", hashlib.sha256(tok_bytes).hexdigest(), len(tok_bytes))
+vanguard.unload_models()
+try:
+    check("A4-06 model_is_cached False before the download", vanguard.model_is_cached() is False)
+    events, toks = [], []
+    ths = [threading.Thread(target=lambda: toks.append(
+        vanguard._tokenizer(lambda done, total: events.append((done, total)))))
+        for _ in range(2)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join(30)
+    check("A4-06 two concurrent first runs share one download",
+          len(hits) == 1 and len(toks) == 2 and toks[0] is toks[1], str(hits))
+    check("A7-12 on_download reports bytes up to the total",
+          bool(events) and events[-1] == (len(tok_bytes), len(tok_bytes)), str(events[-2:]))
+finally:
+    srv.shutdown()
+    (vanguard._BASE_URL, vanguard._MODEL_DIR, vanguard._DEV_DIR) = saved[:3]
+    vanguard.VANGUARD_FILE_META.clear()
+    vanguard.VANGUARD_FILE_META.update(saved[3])
+    vanguard.unload_models()
+
+# -- feature gating (A6-18) --
+_F._installed = lambda m: m in ("PIL", "numpy")
+try:
+    check("A6-18 Core-only install keeps Marquee for ASCII Art",
+          _F.marquee_tools() == ["ASCII Art"] and _F.section_available("Marquee"))
+    _F._installed = lambda m: m in ("PIL", "numpy", "rembg", "onnxruntime")
+    check("A6-18 bg remover offered with only its Flash/Mid deps",
+          _F.bg_tiers() == ["Flash", "Mid"]
+          and _F.marquee_tools() == ["Background Remover", "ASCII Art"], str(_F.marquee_tools()))
+finally:
+    _F._installed = _real_inst
+
+# -- Nexus (A5-01 / A8-04 / A8-09 / A8-10 / A8-13) --
+now = nexus.parse_datetime("now")
+check("A8-04 'now' and '' are aware instants",
+      now.tzinfo is not None and nexus.parse_datetime("").tzinfo is not None)
+tokyo = nexus.convert_timezone(now, "America/Los_Angeles", "Asia/Tokyo")
+check("A8-04 now -> Tokyo is the real Tokyo time",
+      abs((tokyo - datetime.now(ZoneInfo("Asia/Tokyo"))).total_seconds()) < 5, str(tokyo))
+sz = nexus.system_timezone()
+check("A5-01 system_timezone matches this PC's UTC offset",
+      sz == "UTC" or (sz in nexus.COMMON_TIMEZONES and datetime.now(ZoneInfo(sz)).utcoffset()
+                      == datetime.now().astimezone().utcoffset()), sz)
+wifi = nexus.build_qr_payload("Wi-Fi", {"ssid": "Home ", "password": "  pass word  "})
+check("A8-09 Wi-Fi SSID/password kept verbatim", wifi == "WIFI:T:WPA;S:Home ;P:  pass word  ;;",
+      repr(wifi))
+vc = nexus.build_qr_payload("vCard", {"first": "Ali", "last": "Smith; Jr", "org": "R&D, Labs; Inc"})
+check("A8-10 vCard text values escaped",
+      r"N:Smith\; Jr;Ali" in vc and r"ORG:R&D\, Labs\; Inc" in vc, vc)
+check("A8-10 vCard FN falls back to the phone",
+      "\nFN:+973 555\n" in nexus.build_qr_payload("vCard", {"phone": "+973 555"}))
+seed = json.loads((ROOT / "assets/data/rates_seed.json").read_text(encoding="utf-8"))
+real_cache, real_urlopen = nexus.RATES_CACHE, urllib.request.urlopen
+nexus.RATES_CACHE = h / "rates.json"
+try:
+    def _cache(**kw):
+        nexus.RATES_CACHE.write_text(json.dumps({**seed, **kw}), encoding="utf-8")
+
+    _cache(date="2099-01-01")
+    check("A8-13 a newer valid cache wins", nexus.load_rates()["source"] == "cache")
+    for label, kw in (("a zero rate", {"date": "2099-01-01", "rates": {**seed["rates"], "USD": 0}}),
+                      ("base USD", {"date": "2099-01-01", "base": "USD"}),
+                      ("an unpadded old date", {"date": "2026-6-1"})):
+        _cache(**kw)
+        check(f"A8-13 cache with {label} falls back to the seed",
+              nexus.load_rates()["source"] == "seed")
+    nexus.RATES_CACHE.write_text('{"base": "EUR", "da', encoding="utf-8")
+    check("A8-13 truncated cache falls back to the seed", nexus.load_rates()["source"] == "seed")
+    nexus.RATES_CACHE.unlink()
+    urllib.request.urlopen = lambda *a, **k: io.BytesIO(
+        b'{"base": "EUR", "date": "2026-12-02", "rates": {"USD": 0}}')
+    check("A8-13 refresh rejects a bad payload and writes no cache",
+          raises(nexus.refresh_rates) is not None and not nexus.RATES_CACHE.exists())
+finally:
+    nexus.RATES_CACHE, urllib.request.urlopen = real_cache, real_urlopen
+
+# -- downloaders (A6-01 / A6-08 / A3-07 / A6-16 / A6-17 / update_downloader) --
+opened, routes = [], {}
+
+
+class _Resp(io.BytesIO):
+    def __init__(self, ct):
+        super().__init__(b"DATA")
+        self.headers = {"Content-Type": ct, "Content-Length": "4"}
+
+
+def _fake_urlopen(req, timeout=None):
+    opened.append(req.full_url)
+    if req.full_url not in routes:
+        raise OSError("offline")
+    return _Resp(routes[req.full_url])
+
+
+urllib.request.urlopen = _fake_urlopen
+try:
+    for bad in ("http://cdn/v.mp4", "file:///C:/Windows/win.ini", ""):
+        e = raises(lambda: tiktok._http_download(bad, h / "t.mp4", None, "video"))
+        check(f"A6-16 tiktok refuses {bad or 'an empty URL'} before any request",
+              e is not None and not opened, str(opened))
+    routes["https://cdn/v.mp4"] = "text/html"
+    e = raises(lambda: tiktok._http_download("https://cdn/v.mp4", h / "t.mp4", None, "video"))
+    check("A6-16 tiktok rejects an HTML error page", e is not None and not (h / "t.mp4").exists())
+    routes.update({"https://cdn/hd.mp4": "text/html", "https://cdn/sd.mp4": "video/mp4",
+                   "https://cdn/wm.mp4": "video/mp4"})
+    opened.clear()
+    tiktok._download_from_data({"title": "clip", "hdplay": "https://cdn/hd.mp4",
+                                "play": "https://cdn/sd.mp4", "wmplay": "https://cdn/wm.mp4"},
+                               "media", h, None)
+    check("A6-16 hdplay -> play fallback, never the watermarked wmplay",
+          "https://cdn/sd.mp4" in opened and "https://cdn/wm.mp4" not in opened, str(opened))
+    opened.clear()
+    raises(lambda: tiktok._resolve("https://vm.tiktok.com/ZMabc123/?web_id=999&_t=tok#f"),
+           Exception)
+    sent = urllib.parse.parse_qs(urllib.parse.urlsplit(opened[0]).query).get("url") \
+        if opened else None
+    check("A6-17 only the bare link is sent to the resolver",
+          sent == ["https://vm.tiktok.com/ZMabc123/"], str(sent))
+finally:
+    urllib.request.urlopen = real_urlopen
+
+
+class _FakeYdl:
+    def __init__(self, infos):
+        self.infos = list(infos)
+
+    def extract_info(self, url, download=False, process=True, ie_key=None):
+        return self.infos.pop(0)
+
+    def prepare_filename(self, info):
+        return str(h / "guess.webm")
+
+
+check("A6-08 playlist / channel links are rejected",
+      raises(lambda: yt._probe_single(_FakeYdl([{"_type": "playlist"}]), "u")) is not None)
+check("A6-08 a url redirect is followed to the video",
+      yt._probe_single(_FakeYdl([{"_type": "url", "url": "v"}, {"_type": "video", "id": "x"}]),
+                       "u").get("id") == "x")
+real_name = h / "عربي [abc].mp3"
+real_name.write_bytes(b"x")
+check("A6-01 the saved path is the file yt-dlp actually wrote",
+      yt._saved_path(_FakeYdl([]), {"requested_downloads": [{"filepath": str(real_name)}]},
+                     ".mp3") == real_name)
+opts = yt._base_opts("x")
+check("A3-07 yt-dlp warnings are logged, not silenced",
+      "logger" in opts and "no_warnings" not in opts)
+runs = []
+real_run = subprocess.run
+subprocess.run = lambda cmd, **kw: (runs.append((cmd, kw)),
+                                    subprocess.CompletedProcess(cmd, 1, "", "pip: boom"))[1]
+try:
+    e = raises(yt.update_downloader)
+finally:
+    subprocess.run = real_run
+cmd, kw = runs[0] if runs else ([], {})
+check("update_downloader: pip -U yt-dlp[default,deno], no window, no cache, no lock",
+      e is not None and "yt-dlp[default,deno]" in cmd and "--no-cache-dir" in cmd
+      and "-c" not in cmd and kw.get("creationflags") == subprocess.CREATE_NO_WINDOW
+      and kw.get("stdin") == subprocess.DEVNULL, str(cmd))
+
+# -- integration extras --
+tp = yt._probe_single(_FakeYdl([{"_type": "url_transparent", "url": "v", "section_start": 29},
+                                {"_type": "video", "id": "x"}]), "u")
+check("A6-08 url_transparent keeps the outer clip metadata", tp.get("section_start") == 29)
+prs = Presentation()
+prs.slides.add_slide(prs.slide_layouts[5]).shapes.title.text = "Quarterly Results\vQ3 2026"
+prs.save(h / "br.pptx")
+check("pptx title soft line break keeps the words apart",
+      "## Quarterly Results Q3 2026" in app.convert_file(h / "br.pptx", "md")
+      .read_text(encoding="utf-8"))
+Image.new("RGBA", (10, 10), (255, 0, 0, 128)).save(h / "semi.png")
+with Image.open(app.convert_file(h / "semi.png", "gif")) as o:
+    check("A6-03 semi-transparent -> gif is flattened onto white",
+          "transparency" not in o.info and o.convert("RGB").getpixel((5, 5))[1] > 100,
+          str(o.convert("RGB").getpixel((5, 5))))
+code = ("import sys, types; sys.path.insert(0, sys.argv[1])\n"
+        "def boom(*a): raise RuntimeError('CUDA init failed')\n"
+        "t = types.ModuleType('torch')\n"
+        "t.cuda = types.SimpleNamespace(is_available=lambda: True, "
+        "get_device_capability=boom, get_device_name=boom)\n"
+        "sys.modules['torch'] = t\n"
+        "from bud3eij.device import pick_device\n"
+        "print(pick_device(), pick_device())")
+r = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True)
+check("A9-01 a CUDA init failure falls back to the CPU (cached)",
+      r.stdout.strip() == "cpu cpu", r.stdout.strip() + r.stderr[-200:])
+subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t):d=1",
+                "-af", "pan=5.1|FC=c0", "-y", str(h / "c51.flac")], check=True)
+arr = sonara._load_audio(h / "c51.flac")
+check("A8-08 5.1 downmix keeps the centre channel",
+      arr.shape[0] == 2 and arr.dtype == np.float32 and float(np.sqrt((arr ** 2).mean())) > 0.1,
+      f"{arr.shape} {arr.dtype}")
+
+# ---- hardware gating: scan, per-tool limits, runtime refusal -------------
+print("\n[hw] hardware gating")
+from bud3eij import background as _bg, device as _dev, hardware as hw  # noqa: E402
+
+_saved_hw = (hw._SCAN, _dev._DEVICE, hw.disk_free_gb)
+
+
+def fake_pc(ram, gpus=(), torch="cu126"):
+    hw._SCAN = {"ram_gb": ram, "cpu": "Test CPU", "threads": 4, "gpus": list(gpus),
+                "torch": torch}
+    _dev._DEVICE = None
+
+
+try:
+    g = hw.parse_gpus("NVIDIA GeForce RTX 3070 Ti, 8192, 8.6, 621.47\nnot a gpu line\n"
+                      "NVIDIA GeForce GTX 1650, 4096, 7.5, 560.94\n")
+    check("parse_gpus reads name/VRAM/cc/driver, skips junk",
+          len(g) == 2 and g[0]["vram_gb"] == 8.0 and g[0]["cc"] == (8, 6)
+          and g[1]["driver"] == (560, 94), str(g))
+    rtx50 = {"name": "RTX 5090", "vram_gb": 32.0, "cc": (12, 0), "driver": (581, 0)}
+    check("gpu_usable: Blackwell needs the cu130 build",
+          not hw.gpu_usable(rtx50, "cu126") and hw.gpu_usable(rtx50, "cu130"))
+    check("gpu_usable: old driver or CPU build -> not usable",
+          not hw.gpu_usable(g[0] | {"driver": (512, 0)}, "cu126")
+          and not hw.gpu_usable(g[0], "cpu"))
+    n_omega = hw.NEEDS["omega"]
+    fake_pc(7.8)  # an 8 GB laptop without an NVIDIA GPU
+    dev, why = hw.assess("omega")
+    check("8 GB, no GPU: Omega is blocked and says what it needs",
+          dev == "cpu" and why and f"{n_omega.cpu_ram:g} GB" in why and "has 8 GB" in why,
+          str(why))
+    fake_pc(7.8, [g[0]])
+    check("8 GB + an 8 GB RTX: Omega runs on the GPU",
+          hw.assess("omega") == ("cuda", None), str(hw.assess("omega")))
+    fake_pc(7.8, [g[1]])  # a 4 GB card: the driver spills the rest to shared memory
+    check("a 4 GB card still runs Omega on the GPU, and says it's slower",
+          hw.assess("omega") == ("cuda", None) and "shared" in hw.verdict("omega")[1],
+          f"{hw.assess('omega')} {hw.verdict('omega')}")
+    fake_pc(7.8, [g[0]], torch="cpu")
+    why = hw.assess("imageprompt")[1]
+    check("CPU-only build + a capable GPU: says to reinstall with the GPU option",
+          bool(why) and "reinstall" in why, str(why))
+    fake_pc(31.8)
+    check("32 GB, no GPU: Omega runs on the processor",
+          hw.assess("omega") == ("cpu", None), str(hw.assess("omega")))
+    fake_pc(None)
+    check("unknown RAM never blocks a tool", hw.assess("omega")[1] is None)
+    fake_pc(15.9)
+    why = hw.assess("sonara", "cpu", extra_gb=20)[1]
+    check("a very long song on 16 GB: asks for a shorter file",
+          bool(why) and "shorter file" in why, str(why))
+    check("a normal song on 16 GB: no extra need", hw.assess("sonara", "cpu")[1] is None)
+    fake_pc(31.8)
+    hw.disk_free_gb = lambda path=hw.MODELS_DIR: 2.0
+    why = hw.assess("imageprompt", cached=False)[1]
+    check("first download refused on a near-full disk", bool(why) and "disk" in why, str(why))
+    check("an already-cached model skips the disk check",
+          hw.assess("imageprompt", cached=True)[1] is None)
+    hw.disk_free_gb = _saved_hw[2]
+    fake_pc(7.8)
+    _dev._DEVICE = "cpu"
+    _bg.unload_models()  # force the load path, where the gate sits
+    try:
+        app.remove_background(src_png, tmp / "hw_omega.png", model="birefnet-hr")
+        check("Omega refuses on an 8 GB PC without a GPU", False, "it ran")
+    except ConversionError as exc:
+        check("Omega refuses on an 8 GB PC without a GPU (clean message)",
+              str(exc).startswith(n_omega.label), str(exc))
+    check("explain: CUDA OOM -> names the NVIDIA fallback setting", "Sysmem" in hw.explain(
+        RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")))
+    check("explain: CPU OOM -> close other apps", "ran out of memory" in hw.explain(
+        RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 9 bytes")))
+    check("explain: other errors pass through", hw.explain(ValueError("boom")) == "boom")
+finally:
+    hw._SCAN, _dev._DEVICE, hw.disk_free_gb = _saved_hw
+
+r = subprocess.run([sys.executable, str(ROOT / "app.py"), "--hardware"],
+                   capture_output=True, text=True)
+check("--hardware prints the scan and exits 0",
+      r.returncode == 0 and "Memory:" in r.stdout and "Omega" in r.stdout,
+      r.stdout[-300:] + r.stderr[-300:])
+
+check("removed deps stay unused (pdfplumber / reportlab / ffmpeg-python)",
+      not {"pdfplumber", "reportlab", "ffmpeg"} & set(sys.modules))
 
 print(f"\n==== {PASS} passed, {FAIL} failed ====")
 sys.exit(1 if FAIL else 0)

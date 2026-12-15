@@ -12,8 +12,9 @@ The caller picks a **mode** and the post type is auto-detected:
 - ``"media"`` on a photo/slideshow    -> its **images** (a per-post subfolder)
 - ``"mp3"``                           -> the post's sound as an **MP3**
 
-Only the public TikTok link is sent to the resolver; nothing of the user's own
-is uploaded. Like ``download_youtube`` this sits outside ``convert_file``.
+Only the public TikTok link (scheme://host/path, no query string) is sent to
+the resolver; nothing of the user's own is uploaded. Like ``download_youtube``
+this sits outside ``convert_file``.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .formats import ConversionError, unique_path
+from .formats import Cancelled, ConversionError, unique_path
 
 # media = the video (mp4) or the photo images; mp3 = just the sound track.
 TIKTOK_MODES = ("media", "mp3")
@@ -39,6 +40,7 @@ _CT_EXT = {
     "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png",
     "image/webp": ".webp", "image/heic": ".heic",
 }
+_BINARY_CT = ("application/octet-stream", "binary/octet-stream")
 
 
 class _ResolverError(Exception):
@@ -79,6 +81,9 @@ def download_tiktok(url: str, mode: str = "media", out_dir=None, progress_hook=N
 # --------------------------------------------------------------------------- #
 def _resolve(url: str) -> dict:
     """Ask the resolver for a post's direct media URLs. Raises _ResolverError."""
+    # Only scheme://host/path: query params carry device ids/share tokens (short
+    # vm.tiktok.com links keep their code in the path, so they still resolve).
+    url = urllib.parse.urlsplit(url)._replace(query="", fragment="").geturl()
     api = _RESOLVER + "?" + urllib.parse.urlencode({"url": url, "hd": 1})
     try:
         req = urllib.request.Request(api, headers=_HEADERS)
@@ -101,8 +106,7 @@ def _download_from_data(data: dict, mode: str, out_dir: Path, progress_hook) -> 
         if not music:
             raise ConversionError("This TikTok post has no downloadable audio.")
         dest = unique_path(out_dir / f"{_safe_name(title)}.mp3")
-        _http_download(music, dest, progress_hook)
-        return dest
+        return _http_download(music, dest, progress_hook, "audio")
 
     if images:  # photo / slideshow post -> images only
         folder = unique_path(out_dir / _safe_name(title))
@@ -116,20 +120,46 @@ def _download_from_data(data: dict, mode: str, out_dir: Path, progress_hook) -> 
             progress_hook({"status": "finished"})
         return folder
 
-    # video post -> no-watermark MP4 (hdplay/play are unwatermarked; wmplay is last resort)
-    video = data.get("hdplay") or data.get("play") or data.get("wmplay")
-    if not video:
-        raise ConversionError("No downloadable video URL was returned for this link.")
+    # video post -> no-watermark MP4. hdplay, then play; never wmplay (watermarked).
+    videos = list(dict.fromkeys(u for u in (data.get("hdplay"), data.get("play")) if u))
+    if not videos:
+        raise ConversionError("No watermark-free video URL was returned for this link.")
     dest = unique_path(out_dir / f"{_safe_name(title)}.mp4")
-    _http_download(video, dest, progress_hook)
-    return dest
+    for video in videos[:-1]:
+        try:
+            return _http_download(video, dest, progress_hook, "video")
+        except Cancelled:
+            raise
+        except ConversionError as exc:
+            print("TikTok hdplay failed, trying play:", exc)
+    return _http_download(videos[-1], dest, progress_hook, "video")
 
 
-def _http_download(url: str, dest: Path, progress_hook=None) -> Path:
+def _open(url: str, kind: str):
+    """Open a resolver-given media URL; returns (response, content type).
+
+    https only (a relative path is on the resolver's own host), and the
+    response must be `kind` media ("video"/"audio"/"image"), not an HTML/JSON
+    error page.
+    """
+    full = urllib.parse.urljoin(_RESOLVER, url or "")
+    if not url or not full.lower().startswith("https://"):
+        raise ConversionError(f"The resolver gave an unusable media URL ({str(url)[:80]}).")
+    resp = urllib.request.urlopen(urllib.request.Request(full, headers=_HEADERS),
+                                  timeout=_TIMEOUT)
+    ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if not (ct.startswith(kind + "/") or ct in _BINARY_CT):
+        resp.close()
+        raise ConversionError(
+            f"The server sent {ct or 'an untyped response'} instead of the {kind} file.")
+    return resp, ct
+
+
+def _http_download(url: str, dest: Path, progress_hook=None, kind: str = "video") -> Path:
     """Stream a single file to `dest`, emitting yt-dlp-shaped progress dicts."""
     try:
-        req = urllib.request.Request(url, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        resp, _ct = _open(url, kind)
+        with resp:
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
             with open(dest, "wb") as fh:
@@ -149,6 +179,8 @@ def _http_download(url: str, dest: Path, progress_hook=None) -> Path:
             dest.unlink()
         except OSError:
             pass
+        if isinstance(exc, ConversionError):  # incl. Cancelled from the hook
+            raise
         raise ConversionError(f"Download failed: {exc}") from exc
     return dest
 
@@ -156,9 +188,8 @@ def _http_download(url: str, dest: Path, progress_hook=None) -> Path:
 def _download_image(url: str, folder: Path, index: int) -> Path:
     """Fetch one carousel image; pick the extension from its content type."""
     try:
-        req = urllib.request.Request(url, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-            ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        resp, ct = _open(url, "image")
+        with resp:
             ext = _CT_EXT.get(ct, ".jpg")
             dest = folder / f"{index:02d}{ext}"
             with open(dest, "wb") as fh:
@@ -182,15 +213,14 @@ def _ytdlp_fallback(url: str, mode: str, out_dir: Path, progress_hook, resolver_
         raise ConversionError(f"Couldn't resolve the TikTok link ({resolver_err}).") from resolver_err
 
     from .ffmpeg import ensure_ffmpeg
+    from .youtube import _base_opts, _probe_single, _saved_path
 
-    base = {
-        "ffmpeg_location": ensure_ffmpeg(),
-        "quiet": True, "no_warnings": True, "restrictfilenames": True,
-    }
+    base = _base_opts(ensure_ffmpeg())
     if progress_hook:
         base["progress_hooks"] = [progress_hook]
     try:
         with yt_dlp.YoutubeDL({**base, "noplaylist": True, "skip_download": True}) as ydl:
+            _probe_single(ydl, url)  # a profile/collection link would fetch every video
             info = ydl.extract_info(url, download=False)
         photo = "/photo/" in (info.get("webpage_url") or url).lower() or bool(
             (info.get("formats") or []) and not any(
@@ -219,9 +249,9 @@ def _ytdlp_fallback(url: str, mode: str, out_dir: Path, progress_hook, resolver_
             suffix = ".mp4"
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            produced = Path(ydl.prepare_filename(info))
-        out = produced.with_suffix(suffix)
-        return out if out.exists() else produced
+            return _saved_path(ydl, info, suffix)
+    except ConversionError:  # ours (incl. Cancelled): already a clear message
+        raise
     except Exception as yexc:  # noqa: BLE001
         raise ConversionError(
             f"TikTok download failed (resolver: {resolver_err}; yt-dlp: {yexc})."

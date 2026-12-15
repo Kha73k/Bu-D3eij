@@ -102,13 +102,22 @@ class StemPlayer:
             if self._idx >= self._frames:  # replay from the top after finishing
                 self._idx = 0
         self.finished = False
-        self._ensure_stream().start()
-        self._playing = True
+        stream = self._ensure_stream()
+        self._playing = True  # before start(): a sub-block tail may end (and clear it) at once
+        try:
+            if not stream.stopped:
+                # A stream that ended via CallbackStop (still draining, or done) is not
+                # "stopped": PortAudio ignores start() until Pa_StopStream has run.
+                stream.stop()
+            stream.start()
+        except Exception:
+            self._playing = False
+            raise
 
     def pause(self):
+        self._playing = False  # first: a failing stop() must not leave the UI "playing"
         if self._stream is not None:
             self._stream.stop()
-        self._playing = False
 
     def toggle(self):
         if self._playing:

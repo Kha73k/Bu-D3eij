@@ -1,0 +1,9 @@
+# PyTorch — CUDA 13.0 build for Blackwell GPUs (compute capability >= 10.0, e.g. the
+# RTX 50-series): the lowest CUDA tag with sm_100/sm_120 kernels for this exact
+# torch 2.12.0 / torchvision 0.27.0 / torchaudio 2.11.0 on cp311 win_amd64 (cu128
+# has no torch 2.12.0 or torchvision 0.27.0 wheels). Needs NVIDIA driver >= 580.
+# ~1.8 GB download. --extra-index-url and +cu130 labels: see torch-cpu.txt.
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.12.0+cu130
+torchaudio==2.11.0+cu130
+torchvision==0.27.0+cu130

@@ -1,8 +1,10 @@
-# PyTorch — CPU build (DEFAULT). Required by the Marquee AI tools and Sonara.
-# Installed from the PyTorch index, not plain PyPI. Install this BEFORE the
-# feature groups so demucs/spandrel resolve against it (a plain PyPI resolve
-# would also land the CPU wheel, but pinning the index keeps it deterministic).
---index-url https://download.pytorch.org/whl/cpu
-torch==2.12.0
-torchaudio==2.11.0
-torchvision==0.27.0
+# PyTorch — CPU build. Required by the Marquee AI tools and Sonara; works on any PC.
+# Comes from the PyTorch index (the +cpu builds aren't on PyPI). --extra-index-url,
+# not --index-url: bootstrap also passes this file as a constraint (-c) to the later
+# steps, and an --index-url there would hide PyPI from them.
+# The +cpu local labels matter: a bare ==2.12.0 is "already satisfied" by a +cu126
+# install, so switching builds on reinstall would silently do nothing.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.12.0+cpu
+torchaudio==2.11.0+cpu
+torchvision==0.27.0+cpu

@@ -20,10 +20,12 @@ from __future__ import annotations
 import math
 import re
 import sys
+import threading
 from pathlib import Path
 
-from .converters import _read_text
-from .formats import ConversionError
+from .converters import _docx_text, _pdf_text, _read_text
+from .formats import Cancelled, ConversionError
+from .hardware import explain, require
 
 # The detector files live next to the other models, in their own subfolder.
 _MODEL_DIR = Path.home() / ".bud3eij" / "models" / "vanguard"
@@ -77,6 +79,9 @@ FLAG_THRESHOLD = 0.60
 _SESSION = None       # onnxruntime InferenceSession (loaded once)
 _TOKENIZER = None     # tokenizers.Tokenizer (loaded once)
 _INPUT_NAMES: set[str] = set()
+# One lazy init/download at a time: a second Detect (e.g. after Reset) waits
+# instead of writing the same .part file or building a second ~2 GB session.
+_LOCK = threading.Lock()
 
 
 def unload_models() -> None:
@@ -99,26 +104,19 @@ def tier_for(score: int) -> str:
 # Text extraction (reuses the same engines as converters.py)
 # --------------------------------------------------------------------------- #
 def extract_document_text(path) -> str:
-    """Return the plain text of a .txt / .docx / .pdf file."""
+    """Return the plain text of a .txt / .docx / .pdf file.
+
+    Uses the converters' own readers, so a file yields the same text here as in
+    a TXT conversion (DOCX tables included in document order; PDFs via PyMuPDF).
+    """
     path = Path(path)
     ext = path.suffix.lower().lstrip(".")
     if ext == "txt":
-        # Same utf-8 -> cp1252 fallback as the converters, so the same file
-        # yields the same text in both places.
         return _read_text(path)
     if ext == "docx":
-        import docx  # lazy
-
-        document = docx.Document(str(path))
-        return "\n".join(p.text for p in document.paragraphs)
+        return _docx_text(path)
     if ext == "pdf":
-        import pdfplumber  # lazy
-
-        parts: list[str] = []
-        with pdfplumber.open(str(path)) as pdf:
-            for page in pdf.pages:
-                parts.append(page.extract_text() or "")
-        return "\n\n".join(parts)
+        return _pdf_text(path)
     raise ConversionError(f"AI text detection needs a .txt/.docx/.pdf; got .{ext or '?'}")
 
 
@@ -135,13 +133,14 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download_resumable(url: str, tmp: Path, total: int) -> None:
+def _download_resumable(url: str, tmp: Path, total: int, on_download=None) -> None:
     """Download `url` to `tmp`, resuming with an HTTP Range request after a stall.
 
     The detector is ~1.7 GB, so a single slow/dropped read shouldn't throw away the
     whole transfer. Retries up to `_DOWNLOAD_RETRIES` times, each resuming from the
     bytes already in `tmp`; raises if it still can't finish (the `.part` is left in
-    place so a later call continues from where it stopped).
+    place so a later call continues from where it stopped). `on_download(done,
+    total)` (bytes) is called after every block, from the calling thread.
     """
     import time
     import urllib.request
@@ -157,25 +156,27 @@ def _download_resumable(url: str, tmp: Path, total: int) -> None:
         try:
             with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT) as resp:  # noqa: S310
                 append = have > 0 and getattr(resp, "status", 200) == 206
+                done = have if append else 0
                 with open(tmp, "ab" if append else "wb") as fh:
                     for block in iter(lambda: resp.read(1 << 20), b""):
                         fh.write(block)
+                        done += len(block)
+                        if on_download:
+                            on_download(done, total)
             if tmp.stat().st_size >= total:
                 return
             last = "connection closed before the file finished"
+        except Cancelled:  # raised by on_download: stop, keep the .part for later
+            raise
         except Exception as exc:  # noqa: BLE001 - any network error -> resume + retry
             last = exc
         time.sleep(min(2 * attempt, 10))
     raise ConversionError(f"download stalled after {_DOWNLOAD_RETRIES} attempts ({last})")
 
 
-def _ensure_file(kind: str) -> Path:
-    """Locate a detector file: frozen-exe bundle, dev export dir, cache, else download.
-
-    On first use the file is downloaded from `_BASE_URL` (SHA-256 + exact-size verified)
-    and cached in `_MODEL_DIR`, mirroring fontid/upscale. The 1.7 GB model is not bundled.
-    """
-    filename, sha256, exact_size = VANGUARD_FILE_META[kind]
+def _local_file(kind: str) -> Path | None:
+    """The detector file if already on disk: frozen-exe bundle, dev export, or cache."""
+    filename, _, exact_size = VANGUARD_FILE_META[kind]
     base = getattr(sys, "_MEIPASS", None)
     if base:
         bundled = Path(base) / "bud3eij" / "models" / "vanguard" / filename
@@ -186,10 +187,31 @@ def _ensure_file(kind: str) -> Path:
     dest = _MODEL_DIR / filename
     if dest.exists() and dest.stat().st_size == exact_size:
         return dest
+    return None
+
+
+def model_is_cached() -> bool:
+    """True when no first-run download is needed (both detector files on disk)."""
+    return all(_local_file(kind) for kind in VANGUARD_FILE_META)
+
+
+def _ensure_file(kind: str, on_download=None) -> Path:
+    """Locate a detector file (`_local_file`), else download it.
+
+    On first use the file is downloaded from `_BASE_URL` (SHA-256 + exact-size verified)
+    and cached in `_MODEL_DIR`, mirroring fontid/upscale. The 1.7 GB model is not bundled.
+    """
+    local = _local_file(kind)
+    if local:
+        return local
+    filename, sha256, exact_size = VANGUARD_FILE_META[kind]
+    dest = _MODEL_DIR / filename
     _MODEL_DIR.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:
-        _download_resumable(_BASE_URL + filename, tmp, exact_size)
+        _download_resumable(_BASE_URL + filename, tmp, exact_size, on_download)
+    except Cancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 - keep the .part so a re-run resumes
         raise ConversionError(
             f"Could not download the AI Text Detector model '{filename}': {exc}. "
@@ -202,31 +224,36 @@ def _ensure_file(kind: str) -> Path:
     return dest
 
 
-def _session():
+def _session(on_download=None):
     global _SESSION, _INPUT_NAMES
-    if _SESSION is None:
-        import onnxruntime as ort  # lazy: heavy
+    with _LOCK:
+        if _SESSION is None:
+            import onnxruntime as ort  # lazy: heavy
 
-        path = _ensure_file("onnx")
-        _SESSION = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-        _INPUT_NAMES = {i.name for i in _SESSION.get_inputs()}
-    return _SESSION
+            require("vanguard", cached=model_is_cached())  # RAM + disk for 1.7 GB
+            path = _ensure_file("onnx", on_download)
+            session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            _INPUT_NAMES = {i.name for i in session.get_inputs()}
+            _SESSION = session
+        return _SESSION
 
 
-def _tokenizer():
+def _tokenizer(on_download=None):
     global _TOKENIZER
-    if _TOKENIZER is None:
-        from tokenizers import Tokenizer  # lazy
+    with _LOCK:
+        if _TOKENIZER is None:
+            from tokenizers import Tokenizer  # lazy
 
-        tok = Tokenizer.from_file(str(_ensure_file("tokenizer")))
-        tok.enable_truncation(max_length=_MAX_TOKENS)
-        pad_id = tok.token_to_id("[PAD]")
-        tok.enable_padding(pad_id=pad_id if pad_id is not None else 0, pad_token="[PAD]")
-        _TOKENIZER = tok
-    return _TOKENIZER
+            tok = Tokenizer.from_file(str(_ensure_file("tokenizer", on_download)))
+            tok.enable_truncation(max_length=_MAX_TOKENS)
+            pad_id = tok.token_to_id("[PAD]")
+            tok.enable_padding(pad_id=pad_id if pad_id is not None else 0, pad_token="[PAD]")
+            _TOKENIZER = tok
+        return _TOKENIZER
 
 
-def _score_chunks(chunks: list[str], progress=None) -> tuple[list[float], list[int]]:
+def _score_chunks(chunks: list[str], progress=None,
+                  on_download=None) -> tuple[list[float], list[int]]:
     """Return (P(AI) in [0,1], scored-token count) for each chunk, in batches.
 
     The token counts reflect truncation at _MAX_TOKENS, so callers can weight the
@@ -235,8 +262,8 @@ def _score_chunks(chunks: list[str], progress=None) -> tuple[list[float], list[i
     """
     import numpy as np
 
-    session = _session()
-    tok = _tokenizer()
+    session = _session(on_download)
+    tok = _tokenizer(on_download)
     probs: list[float] = []
     tokens: list[int] = []
     total = max(1, len(chunks))
@@ -281,7 +308,7 @@ def _chunk_spans(text: str) -> list[tuple[int, int]]:
     return chunks
 
 
-def detect_ai_text(source, *, is_file: bool = False, progress=None) -> dict:
+def detect_ai_text(source, is_file: bool = False, progress=None, on_download=None) -> dict:
     """Estimate AI-generated probability of `source` (text str, or a file if `is_file`).
 
     Returns a dict: `score` (0-100 int), `tier` (str), `spans` (list of
@@ -289,8 +316,10 @@ def detect_ai_text(source, *, is_file: bool = False, progress=None) -> dict:
     `text` (the analysed text), `too_short` (bool), `model` (str), `word_count` (int).
 
     `progress(frac)` (optional) is called with a float in [0,1] as chunks are scored
-    (GUI-agnostic — marshal back to the UI thread yourself). Failures raise
-    `ConversionError`. Detection is an estimate, not proof — present it as such.
+    (GUI-agnostic — marshal back to the UI thread yourself). `on_download(done, total)`
+    (bytes, optional) reports the first-run model download from the same thread — see
+    `model_is_cached()`. Failures raise `ConversionError`. Detection is an estimate,
+    not proof — present it as such.
     """
     text = extract_document_text(source) if is_file else str(source)
     text = (text or "").strip()
@@ -302,11 +331,12 @@ def detect_ai_text(source, *, is_file: bool = False, progress=None) -> dict:
     chunk_texts = [text[s:e] for s, e in spans]
 
     try:
-        probs, tokens = _score_chunks(chunk_texts, progress=progress)
+        probs, tokens = _score_chunks(chunk_texts, progress=progress,
+                                      on_download=on_download)
     except ConversionError:
         raise
     except Exception as exc:  # noqa: BLE001
-        raise ConversionError(f"AI text detection failed: {exc}") from exc
+        raise ConversionError(f"AI text detection failed: {explain(exc)}") from exc
 
     # Weight by the tokens actually scored (truncation-aware), so a merged
     # mega-chunk on a huge document can't dominate the mean with unscored text.

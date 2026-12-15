@@ -15,6 +15,8 @@ action); everything else runs offline with no account and no usage limits.
 from __future__ import annotations
 
 import json
+import math
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -79,15 +81,29 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
-def _normalize_rates(rates: dict) -> dict[str, float]:
-    """Coerce to {CODE: float} and guarantee the EUR base is present (1.0)."""
+def _valid_rates(data) -> dict[str, float] | None:
+    """``{CODE: rate}`` (EUR added as 1.0) from a base-EUR rate payload, or None
+    when it can't be trusted: it needs base EUR, a YYYY-MM-DD date, USD (the
+    Gulf pegs hang off it), ~a full ECB set, and every rate finite and > 0 (a
+    zero would divide by zero for every conversion from that currency)."""
+    if not isinstance(data, dict) or data.get("base") != "EUR":
+        return None
+    try:
+        datetime.strptime(data.get("date"), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    if len(data["date"]) != 10:  # unpadded "2026-6-1" would mis-sort in load_rates
+        return None
+    raw = data.get("rates")
+    if not isinstance(raw, dict):
+        return None
     out = {"EUR": 1.0}
-    for code, value in rates.items():
-        try:
-            out[str(code).upper()] = float(value)
-        except (TypeError, ValueError):
-            continue
-    return out
+    for code, value in raw.items():
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0):
+            return None
+        out[str(code).upper()] = float(value)
+    return out if "USD" in out and len(out) >= 20 else None
 
 
 def _augment_pegged(rates: dict[str, float]) -> dict[str, float]:
@@ -107,18 +123,21 @@ def _augment_pegged(rates: dict[str, float]) -> dict[str, float]:
 def load_rates() -> dict:
     """Return the best available rate table without touching the network.
 
-    Load order is **cache → bundled seed** so a brand-new, offline machine still
-    converts. Returns ``{"rates": {CODE: float (base EUR)}, "date": str,
-    "source": "cache" | "seed"}``. Raises if neither source exists.
+    Uses whichever valid table is newer by date — the refreshed cache or the
+    bundled seed (an app update can ship a seed newer than an old refresh), so a
+    brand-new, offline machine still converts. Returns ``{"rates": {CODE: float
+    (base EUR)}, "date": str, "source": "cache" | "seed"}``. Raises if neither
+    is usable.
     """
-    cached = _read_json(RATES_CACHE)
-    if cached and cached.get("rates"):
-        return {"rates": _augment_pegged(_normalize_rates(cached["rates"])),
-                "date": cached.get("date", "?"), "source": "cache"}
-    seed = _read_json(_resource(_SEED_REL))
-    if seed and seed.get("rates"):
-        return {"rates": _augment_pegged(_normalize_rates(seed["rates"])),
-                "date": seed.get("date", "?"), "source": "seed"}
+    best = None
+    for source, path in (("cache", RATES_CACHE), ("seed", _resource(_SEED_REL))):
+        data = _read_json(path)
+        rates = _valid_rates(data)
+        if rates and (best is None or data["date"] > best["date"]):  # ISO dates sort
+            best = {"rates": _augment_pegged(rates), "date": data["date"],
+                    "source": source}
+    if best:
+        return best
     raise ConversionError(
         "No currency rates available — no cache and no bundled snapshot.")
 
@@ -138,15 +157,17 @@ def refresh_rates() -> dict:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise ConversionError(f"Could not fetch live rates: {exc}") from exc
-    rates = _normalize_rates(data.get("rates", {}))
-    if len(rates) <= 1:
-        raise ConversionError("Live rates came back empty — keeping the cached set.")
-    date = data.get("date") or datetime.now().strftime("%Y-%m-%d")
+    rates = _valid_rates(data)
+    if not rates:
+        raise ConversionError("Live rates came back incomplete — keeping the cached set.")
+    date = data["date"]
     try:
         _NEXUS_DIR.mkdir(parents=True, exist_ok=True)
-        RATES_CACHE.write_text(  # cache the pure ECB set; pegs are added at load
+        tmp = RATES_CACHE.with_name(RATES_CACHE.name + ".tmp")
+        tmp.write_text(  # cache the pure ECB set; pegs are added at load
             json.dumps({"date": date, "base": "EUR", "rates": rates}, indent=2),
             encoding="utf-8")
+        os.replace(tmp, RATES_CACHE)  # atomic: a kill mid-write can't truncate it
     except Exception as exc:  # noqa: BLE001 - caching is best-effort
         print("Could not cache rates:", exc)
     return {"rates": _augment_pegged(dict(rates)), "date": date, "source": "network"}
@@ -270,8 +291,7 @@ def convert_units(value: float, src_unit: str, dst_unit: str) -> float:
 # --------------------------------------------------------------------------- #
 # Time zones (stdlib zoneinfo + the tzdata package)
 # --------------------------------------------------------------------------- #
-# A small set of zones for the pinned world-clock list. The user's own zone is
-# added by the GUI from the system default.
+# A small set of zones for the pinned world-clock list.
 WORLD_CLOCK_ZONES = [
     "UTC", "America/Los_Angeles", "America/New_York", "Europe/London",
     "Europe/Paris", "Asia/Dubai", "Asia/Kolkata", "Asia/Tokyo",
@@ -302,16 +322,64 @@ def list_timezones() -> list[str]:
     return sorted(available_timezones())
 
 
+# Windows zone key -> COMMON_TIMEZONES entry, for the entries that share UTC
+# offsets (offset matching alone would pick whichever is listed first).
+_WINDOWS_ZONES = {
+    "Romance Standard Time": "Europe/Paris",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "Turkey Standard Time": "Europe/Istanbul",
+    "Russian Standard Time": "Europe/Moscow",
+    "Arab Standard Time": "Asia/Riyadh",
+    "Arabian Standard Time": "Asia/Dubai",
+    "China Standard Time": "Asia/Shanghai",
+    "Singapore Standard Time": "Asia/Singapore",
+    "W. Australia Standard Time": "Australia/Perth",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "Korea Standard Time": "Asia/Seoul",
+}
+
+
+def _windows_zone() -> str | None:
+    """COMMON_TIMEZONES entry for Windows' (non-localised) zone key, else None."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation") as key:
+            return _WINDOWS_ZONES.get(winreg.QueryValueEx(key, "TimeZoneKeyName")[0])
+    except Exception:  # noqa: BLE001 - not Windows / unreadable: offset match only
+        return None
+
+
+def system_timezone() -> str:
+    """Best-effort IANA name for this PC's zone: Windows' own zone (when it is in
+    COMMON_TIMEZONES), else the first entry whose UTC offsets now, in January and
+    in July all match the PC's, else "UTC"."""
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now()
+    probes = (now, now.replace(month=1, day=1), now.replace(month=7, day=1))
+    local = [p.astimezone().utcoffset() for p in probes]
+    # The offset check also vets the Windows guess (e.g. auto-DST switched off).
+    for name in [n for n in (_windows_zone(),) if n] + COMMON_TIMEZONES:
+        zone = ZoneInfo(name)
+        if [p.replace(tzinfo=zone).utcoffset() for p in probes] == local:
+            return name
+    return "UTC"
+
+
 def parse_datetime(text: str) -> datetime:
-    """Parse the time-zone tool's free-text input into a naive datetime.
+    """Parse the time-zone tool's free-text input.
 
     Accepts ISO (``2026-06-13T14:30``), ``YYYY-MM-DD HH:MM[:SS]``, a bare date,
-    or a bare ``HH:MM`` (assumes today). Empty or ``now`` returns the current
-    local time.
+    or a bare ``HH:MM`` (assumes today) — returned naive, i.e. a wall time for
+    :func:`convert_timezone` to read in the From zone. Empty or ``now`` returns
+    the current *instant* as an aware datetime, so it converts correctly whatever
+    the From zone is.
     """
     text = (text or "").strip()
     if not text or text.lower() == "now":
-        return datetime.now().replace(microsecond=0)
+        return datetime.now().astimezone().replace(microsecond=0)
     try:
         return datetime.fromisoformat(text)
     except ValueError:
@@ -333,7 +401,8 @@ def parse_datetime(text: str) -> datetime:
 def convert_timezone(dt: datetime, src_tz: str, dst_tz: str) -> datetime:
     """Interpret `dt` as wall-time in `src_tz` and return it in `dst_tz`.
 
-    The result is timezone-aware; a naive `dt` is localised to `src_tz` first.
+    The result is timezone-aware; a naive `dt` is localised to `src_tz` first,
+    an aware one (e.g. ``parse_datetime("now")``) is an instant and just moves.
     """
     from zoneinfo import ZoneInfo
 
@@ -377,6 +446,12 @@ def _esc_wifi(value: str) -> str:
     return "".join(out)
 
 
+def _esc_vcard(value: str) -> str:
+    """Escape a vCard 3.0 text value (RFC 2426): \\ ; , and newlines."""
+    value = value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+    return "\\n".join(value.splitlines())
+
+
 def build_qr_payload(kind: str, fields: dict) -> str:
     """Build the encoded string for a QR content type.
 
@@ -390,14 +465,15 @@ def build_qr_payload(kind: str, fields: dict) -> str:
         return g("text")
 
     if kind == "Wi-Fi":
-        ssid = g("ssid")
-        if not ssid:
+        # SSID/password are kept verbatim: edge spaces are legal and meaningful.
+        ssid = str(fields.get("ssid") or "")
+        if not ssid.strip():
             return ""
         enc_label = g("encryption") or "WPA/WPA2"
         t = {"WPA/WPA2": "WPA", "WEP": "WEP", "None": "nopass"}.get(enc_label, "WPA")
         parts = [f"WIFI:T:{t}", f"S:{_esc_wifi(ssid)}"]
         if t != "nopass":
-            parts.append(f"P:{_esc_wifi(g('password'))}")
+            parts.append(f"P:{_esc_wifi(str(fields.get('password') or ''))}")
         if fields.get("hidden"):
             parts.append("H:true")
         return ";".join(parts) + ";;"
@@ -429,12 +505,14 @@ def build_qr_payload(kind: str, fields: dict) -> str:
         first, last = g("first"), g("last")
         if not (first or last or g("phone") or g("email")):
             return ""
+        # FN is required: fall back to the org / email / phone when there's no name.
+        name = (first + " " + last).strip() or g("org") or g("email") or g("phone")
         lines = ["BEGIN:VCARD", "VERSION:3.0",
-                 f"N:{last};{first}", f"FN:{(first + ' ' + last).strip()}"]
+                 f"N:{_esc_vcard(last)};{_esc_vcard(first)}", f"FN:{_esc_vcard(name)}"]
         if g("org"):
-            lines.append(f"ORG:{g('org')}")
+            lines.append(f"ORG:{_esc_vcard(g('org'))}")
         if g("title"):
-            lines.append(f"TITLE:{g('title')}")
+            lines.append(f"TITLE:{_esc_vcard(g('title'))}")
         if g("phone"):
             lines.append(f"TEL;TYPE=CELL:{g('phone')}")
         if g("email"):

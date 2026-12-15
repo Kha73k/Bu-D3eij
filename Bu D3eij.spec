@@ -7,11 +7,8 @@ from PyInstaller.utils.hooks import copy_metadata
 datas = [('AppLogo.ico', '.'), ('DashboardLogo.png', '.'), ('bud3eij_theme.json', '.'), ('assets', 'assets'), ('assets/data/rates_seed.json', 'assets/data')]
 binaries = []
 hiddenimports = ['tabulate', 'win32timezone']
-datas += collect_data_files('pdfminer')
-datas += collect_data_files('pdfplumber')
 datas += collect_data_files('docx')
 datas += collect_data_files('pdf2docx')
-datas += collect_data_files('reportlab')
 datas += copy_metadata('pymatting')
 datas += copy_metadata('rembg')
 datas += copy_metadata('torch')

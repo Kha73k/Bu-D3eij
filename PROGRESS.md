@@ -2,9 +2,9 @@
 
 Running log of what's done and what's next. Update at the end of each session.
 
-_Last updated: 2026-06-20 (TikTok downloader section — SnapTik-style, no watermark)_
+_Last updated: 2026-12-16 (v4.5.0 released — Phase 0 of docs/OVERHAUL_PLAN.md + hardware gating)_
 
-## Status: working app — v4.4.0 (TikTok downloader: video/photo/MP3, no-watermark via tikwm resolver + yt-dlp fallback)
+## Status: working app — v4.5.0 released 2026-12-16. Next: the decisions D1–D6, then Phase 1 of `docs/OVERHAUL_PLAN.md`
 
 Core app, all required conversions, Recent history, Batch Convert, YouTube
 downloads, a **Marquee** image-editing section (Background Remover **+ Image
@@ -26,12 +26,185 @@ upgrade (UltraSharp V2 + BiRefNet-HR); **v4.2 = Nexus utilities section
 (offline currency/units/time-zone converter + QR-code generator)**; **v4.3 =
 Marquee gains Image → Prompt (Qwen2-VL-2B image captioner) + ASCII Art**;
 **v4.4 = TikTok downloader section (SnapTik-style no-watermark video/photo/MP3
-via a tikwm resolver, yt-dlp fallback)**.
+via a tikwm resolver, yt-dlp fallback)**; **v4.5 = audit hotfix (Phase 0 of the v5
+overhaul plan): image/doc/download/Sonara/GPU fixes + a pinned, GPU-aware
+installer**.
 
 The project is now a **private GitHub repo**: https://github.com/Kha73k/Bu-D3eij
 (branch `main`; v1.4 developed on `redesign-1.4`). Commit/push as work lands.
 
 ## Completed
+
+### 2026-12-16 — v4.5.0 released
+Merged `v4.5-hotfix` into `main` and published the GitHub release with the
+compiled installer. The installer was not run on a clean VM first (the user chose
+to skip that test).
+
+### 2026-12-06 — v4.5.0: hardware gating
+The app now scans the PC and refuses heavy AI tools it can't run, with the reason.
+- New `bud3eij/hardware.py`:
+  - `scan()` reads RAM, the CPU, NVIDIA GPUs (nvidia-smi) and the torch build,
+    once and without importing torch.
+  - `NEEDS` holds the per-tool limits. `assess()`/`verdict()` give the device
+    and the reason, `require()` is the runtime gate, and `explain()` rewords
+    out-of-memory errors.
+  - Wired into Omega, Image → Prompt (plus a disk check and a new
+    `model_is_cached()`), the Upscaler (before its Lanczos fallback), Sonara
+    (scaled by audio length) and the AI Detector (plus a disk check).
+- GUI:
+  - Each heavy start handler refuses through `_hw_blocked`.
+  - A blocked tier shows a ⚠ caption (`_tier_caption`).
+  - The single-model panels give the reason as soon as they open.
+  - Tools has a **This PC** card.
+- CLI: `--hardware`.
+- **Measured** (i5-12400F / 32 GB / RTX 3070 Ti):
+
+  | Tool | GPU | CPU (peak RAM) |
+  |------|-----|----------------|
+  | Omega | 5.0 GB VRAM, 2.9 GB RAM | **17.3 GB** (the old "~10 GB" note was wrong) |
+  | Image → Prompt | 4.3 GB VRAM, 4.7 GB RAM | **13.0 GB** |
+  | Upscaler Fast | 0.2 GB VRAM | 1.7 GB (4K) |
+  | Upscaler Max | 1.4 GB VRAM | 2.9 GB (1080p) |
+  | Stem Splitter | 1.0 GB VRAM; 2.0 / 3.0 GB RAM at 1 / 4 min (~0.33 GB/min) | 2.4 GB (1 min) |
+  | AI Text Detector | runs on the CPU | 2.3 GB |
+
+  rembg, OCR and font ID peak near 1 GB, so they aren't gated.
+- **Decision: a small GPU still runs the tool.**
+  - Image → Prompt followed by Omega reached a 9.1 GB peak on the 8 GB card and
+    ran at normal speed. The NVIDIA driver (536.40+) spills into shared memory.
+  - So a card below `gpu_vram` stays on the GPU; it's slower there, but the CPU
+    path needs ~17 GB for Omega. An early "too little VRAM → CPU" rule was
+    dropped.
+  - An OOM names the "CUDA - Sysmem Fallback Policy" setting.
+  - Not verified on a real 4 GB card: an idle VRAM-hog process gets evicted by
+    WDDM, so it can't simulate one.
+- **Verified:** test_headless 204/204, test_gui_smoke 134/134, test_installer
+  55/55, test_com_paths 7/7, `app.py --hardware`, and screenshots of the Tools
+  card and the Omega caption on a faked 8 GB PC.
+- **Still open:** without a GPU, Omega (24 GB) and Image → Prompt (16 GB) are now
+  refused on most laptops. Running them at a lower CPU resolution/precision
+  (Omega at 1024², Qwen in bf16) could bring them to 8–16 GB PCs. It needs a
+  quality A/B first.
+
+### 2026-12-03 — v4.5.0 hotfix (Phase 0 of the v5 overhaul plan)
+A multi-agent audit (`docs/AUDIT_2026-12.md`, 152 findings) produced the v5 plan
+(`docs/OVERHAUL_PLAN.md`). This session shipped its **Phase 0** on branch
+`v4.5-hotfix`: all 13 must-fix rows (#6's RAM warning deferred; #12 done with one
+constraints file, see OVERHAUL_PLAN) and every "cheap win" except the model swaps.
+Five parallel groups did the work, each followed by a review and a fix round, then
+an integration pass. `APP_VERSION` and the `.iss` `AppVersion` are both `4.5.0`.
+Released as v4.5.0 on 2026-12-16 (see above).
+- **Converters (A6-02…06, A6-11…13, A6-15, A6-19):**
+  - New `formats.open_image` (EXIF transpose; CMYK→RGB; I;16/I/F scaled to 8-bit
+    L) plus `flatten` (alpha onto white), `has_alpha`, `contrast_bg` and
+    `Cancelled`. Every image tool uses them.
+  - GIF output keeps hard-edged alpha (`_gif_ready`). JPEG is saved at q92; WebP
+    is lossless from lossless sources. The ICC profile is kept only when it matches
+    the output mode.
+  - TXT→PDF and the DOCX/PPTX text-only fallbacks use a PyMuPDF Story
+    (`_write_text_pdf`), so Arabic and CJK shape correctly. reportlab is gone.
+  - `_read_text` tries a BOM first, then UTF-8, then the locale codepage, then
+    cp1252.
+  - New readers: `_pdf_text` (PyMuPDF; pdfplumber is gone), `_docx_text` (tables,
+    including nested ones, in document order), and `_iter_shapes`/`_slide_title`/
+    `_slide_text` (grouped shapes; missing notes no longer crash).
+  - `convert_av` calls ffmpeg through `subprocess` with `CREATE_NO_WINDOW`;
+    ffmpeg-python is gone.
+  - Word COM opens files read-only, with a dummy password and
+    `AddToRecentFiles=False`.
+- **ML + audio modules (A9-01 runtime, A7-01…06, A7-09, A7-10, A7-12, A7-13,
+  A8-01, A8-03, A8-05/06/08, A3-05/A8-12/A4-11, A2-04):**
+  - New `bud3eij/device.py`: `pick_device()` checks torch's arch list and runs a
+    tiny CUDA op; `free_cuda()` is shared.
+  - Omega uses an fp32 dtype on CPU. Inference runs under `torch.inference_mode()`,
+    and the CUDA cache is trimmed after each run.
+  - OCR tiers are explicit for rapidocr 3.9.1. Fast = bundled PP-OCRv6 small.
+    Max = the v6 small detector, loosened, plus the PP-OCRv5 English recogniser
+    (~8 MB) and a pre-upscale. v6 medium was measured and rejected.
+  - Sonara decodes through ffmpeg directly; the torchaudio fallback is gone.
+    `split_stems(cancel=…)` stops within one segment.
+  - `StemPlayer.play` restarts after the song ends. The Upscaler keeps alpha and
+    honours `_SR_MIN_GAIN` on every pass.
+  - Vanguard got a download lock, `on_download`, and `model_is_cached()`.
+  - A save path whose suffix was rewritten goes through `unique_path` again.
+- **GUI (`app.py`):**
+  - Per-panel run tokens: `_start_run`, `_job_current`, `_abandon_run` and
+    `_still_finishing`, with `_inflight` and `FINISHING_NOTE`.
+  - Sonara and Upscaler cancel; Batch has Cancel and a summary.
+  - The Vanguard highlight inserts tagged segments.
+  - Marquee is gated per tool (`features.marquee_tools()`/`bg_tiers()`).
+  - YouTube got a "Compatible (H.264)" switch. Tools got "Update downloaders".
+  - The Time Zone From default is the system zone.
+  - Small fixes: the ScrollArea height re-sync, the GradientButton dead click,
+    slider wheel handling, QR clipboard safety, guarded `customtkinter`/
+    `tkinterdnd2` imports with a message box, and the CLI stdout reconfigure.
+- **Downloaders + Nexus:**
+  - YouTube: outtmpl `%(title).150B [%(id)s].%(ext)s`, playlist/channel rejection,
+    deno `js_runtimes`, warnings to `app.log`, `compatible=`, and
+    `update_downloader()`.
+  - TikTok: https only, a Content-Type check, no `wmplay`, the query stripped, and
+    a playlist guard in the yt-dlp fallback.
+  - Nexus: aware `parse_datetime("now")`, `system_timezone()` (the Windows zone key
+    first, then offsets), validated/atomic/newer-wins rates, and Wi-Fi/vCard
+    escaping.
+- **Installer + requirements (A9-01…07, A9-10):**
+  - `requirements/constraints.txt` (107 pins) and the new `torch-cu130.txt`.
+    Torch pins carry `+cpu/+cu126/+cu130` labels, with `--extra-index-url`.
+  - `yt-dlp[default,deno]` is upgraded on every setup run.
+  - Bootstrap order: Core → yt-dlp → torch-free groups → torch → torch groups.
+  - The `--torch auto` mapping comes from `nvidia-smi` (cc ≥ 10.0 → cu130 at driver
+    580+, else cu126 at 527.41+, else cpu).
+  - `--log install.log` and `--no-cache-dir`.
+  - Failure handling: no "Launch" and an exit code of 1. Uninstall cleanup asks
+    before deleting models.
+  - New `ai` parent component; THIRD_PARTY/SYSTEM_REQUIREMENTS updated.
+- **Lead follow-ups after integration:**
+  - `formats.contrast_bg()` flattens onto black when the visible pixels are mostly
+    light. Font ID, Image→Prompt and ASCII Art's .txt/mono output use it, which
+    fixes white-on-transparent artwork vanishing (a regression against v4.4).
+  - `plan_install` moves Vanguard ahead of the torch step.
+  - The Marquee subtitle is now generic ("Image editing — pick a tool below.").
+- **Verified** with the `.venv` python. The `.venv` is now an overlay on the
+  installed app env (`python -m venv --system-site-packages`).
+  - test_installer 55/55, test_gui_smoke 128/128, test_com_paths 7/7 (real Word
+    and PowerPoint, including an encrypted docx that must not hang or leak
+    WINWORD), test_headless 186/186.
+  - CLI smoke: an EXIF-rotated JPEG comes out upright. TXT→PDF with Arabic, CJK,
+    indents and tabs renders correctly. `--convert-tz now` matches real UTC.
+    `--qr` decodes back. An Arabic filename piped to stdout exits 0.
+  - The `.iss` compiles with ISCC 6.
+- **Decisions:**
+  - Fix in `bud3eij/` (it becomes the v5 sidecar). Only fix small things in
+    `app.py`.
+  - One worker per panel: a detached run must finish before the panel starts a
+    new one.
+  - OCR passes transparent images to rapidocr as RGBA (its own contrast
+    composite). It doesn't flatten them.
+  - Certifi/requests/urllib3 stay unpinned (yt-dlp raises their floors).
+  - No `--only-binary`, because of sdist-only demucs dependencies.
+  - The model swaps (BG Flash/Mid → BiRefNet, Image→Prompt → Qwen3-VL) were
+    deferred until they get an A/B test.
+- **Known limitations (still open):**
+  - Dropping a new file on a busy Upscaler or Sonara panel cancels the run
+    silently.
+  - 16-bit greyscale PNG/TIFF → PNG/TIFF is now 8-bit.
+  - Animated GIF→WebP is still lossy q80 (A6-14).
+  - TXT→PDF takes ~24 s for 200 KB on one line with no spaces.
+  - The installer's `ai` disk estimate omits ~2.5 GB of temporary wheel space.
+  - A requirements file missing from a build only logs "pip exit code 1".
+  - Kepler GPUs are told to update their driver, which never helps.
+  - Without a GPU, Omega needs 24 GB of RAM and Image→Prompt 16 GB (now gated,
+    see the 2026-12-06 entry); a lower CPU resolution/precision could lower that.
+  - The installed app env still carries reportlab/pdfplumber/ffmpeg-python until
+    the app is uninstalled and installed fresh (installing over an existing copy
+    keeps them). They are unused and harmless.
+  - The installer's wizard and uninstaller have not been run on a clean VM yet.
+  - Custom-setup upgrades from ≤ 4.4.0 see Marquee/Sonara unchecked.
+- **Next:**
+  1. Run the installer in Windows Sandbox (`installer/test-sandbox.ps1`), then
+     merge and release v4.5.0.
+  2. **Phase 1** of `docs/OVERHAUL_PLAN.md`: the `bud3eij/rpc.py` sidecar, golden
+     tests, the port-contract list, model export tooling, and release safety.
 
 ### 2026-06-17 — Post-launch fix: Sonara crash under pythonw (v4.3.3)
 A friend's install hit `Stem splitting failed: 'NoneType' object has no attribute
@@ -1081,8 +1254,8 @@ was done and verified in isolation. **`APP_VERSION = "3.0.1"`** (polish bump).
 
 ## Decisions & constraints
 - **Python 3.11** (not 3.14) for guaranteed wheels of the native-extension deps.
-- **High-fidelity docs:** pdf2docx + docx2pdf (Word); reportlab is the text-only
-  DOCX→PDF fallback when Word/COM is unavailable.
+- **High-fidelity docs:** pdf2docx + direct Word COM (`_docx_to_pdf_word`); the
+  text-only fallback when Word/COM is unavailable is `_write_text_pdf` (PyMuPDF).
 - **Exe:** one-folder (faster, more reliable for this dep set) and **windowed**;
   ffmpeg is **not** bundled (relies on system install — app is for personal use).
 - Output is always saved next to the source; existing files are never

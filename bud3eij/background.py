@@ -14,7 +14,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .formats import ConversionError, IMAGE_EXTS, unique_path
+from .device import free_cuda
+from .formats import ConversionError, IMAGE_EXTS, flatten, open_image, unique_path
+from .hardware import explain, require
 
 # Marquee background-removal tiers -> (model name, one-line blurb).
 # Flash/Mid are rembg models (each downloads its own .onnx on first use);
@@ -41,13 +43,7 @@ def unload_models() -> None:
     global _BIREFNET
     _REMBG_SESSIONS.clear()
     _BIREFNET = None
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001 - freeing memory must never raise
-        pass
+    free_cuda(collect=True)
 
 
 def _birefnet_hr():
@@ -58,11 +54,14 @@ def _birefnet_hr():
         import torch
         from transformers import AutoModelForImageSegmentation  # lazy: heavy
 
+        device = require("omega")  # GPU with enough VRAM, else CPU if RAM allows
+        # transformers 5 defaults to dtype="auto" = the fp16 checkpoint dtype, which
+        # can't run on CPU against fp32 input -> ask for fp32 there explicitly.
         model = AutoModelForImageSegmentation.from_pretrained(
             BIREFNET_HR_REPO, trust_remote_code=True,
             revision=BIREFNET_HR_REVISION,
+            dtype=torch.float16 if device == "cuda" else torch.float32,
         )
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         model = model.to(device)
         if device == "cuda":
             model = model.half()  # fp16: fits 2048x2048 comfortably in 8 GB
@@ -82,12 +81,16 @@ def _remove_birefnet_hr(im):
         transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
-    rgb = im.convert("RGB")
-    x = prep(rgb)[None].to(device)
+    x = prep(flatten(im))[None].to(device)
     if device == "cuda":
         x = x.half()
-    with torch.no_grad():
-        pred = model(x)[-1].sigmoid().float().cpu()
+    try:
+        with torch.inference_mode():
+            pred = model(x)[-1].sigmoid().float().cpu()
+    finally:
+        del x
+        if device == "cuda":
+            free_cuda()
     mask = transforms.ToPILImage()(pred[0].squeeze().clamp(0, 1))
     out = im.convert("RGBA")
     out.putalpha(mask.resize(out.size))
@@ -106,7 +109,6 @@ def remove_background(src, out_path=None, model: str = "isnet-general-use",
     de-duplicated with ` (n)`. Like `download_youtube`, this lives outside
     `convert_file`/`CONVERSIONS` — it has no target format to choose.
     """
-    from PIL import Image
     from rembg import new_session, remove  # lazy: heavy (onnxruntime + model)
 
     src = Path(src)
@@ -116,23 +118,26 @@ def remove_background(src, out_path=None, model: str = "isnet-general-use",
 
     try:
         if model == "birefnet-hr":  # v4.1 Omega: torch/CUDA path
-            with Image.open(src) as im:
-                result = _remove_birefnet_hr(im)
+            result = _remove_birefnet_hr(open_image(src))
         else:
             session = _REMBG_SESSIONS.get(model)
             if session is None:
                 # Downloads this model's .onnx on first use, then caches in ~/.u2net.
                 session = new_session(model)
                 _REMBG_SESSIONS[model] = session
-            with Image.open(src) as im:
-                result = remove(im.convert("RGBA"), session=session)
+            result = remove(open_image(src).convert("RGBA"), session=session)
+    except ConversionError:  # incl. "this PC can't run Omega"
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise ConversionError(f"Background removal failed: {exc}") from exc
+        raise ConversionError(f"Background removal failed: {explain(exc)}") from exc
 
     out = Path(out_path) if out_path else src.with_name(f"{src.stem}_no-bg.png")
-    if out.suffix.lower() != ".png":
+    rewritten = out.suffix.lower() != ".png"
+    if rewritten:
         out = out.with_suffix(".png")  # transparency requires PNG
-    if not (overwrite and out_path):
-        out = unique_path(out)  # auto-named output never clobbers a file
+    # Only the exact path the dialog confirmed may be replaced: an auto-named or
+    # suffix-rewritten output never clobbers a file.
+    if rewritten or not (overwrite and out_path):
+        out = unique_path(out)
     result.save(out, "PNG")
     return out

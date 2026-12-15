@@ -13,10 +13,11 @@ from __future__ import annotations
 import re
 import shutil
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 
-from .formats import ConversionError, IMAGE_EXTS
+from .formats import ConversionError, IMAGE_EXTS, contrast_bg, flatten, open_image
 
 MODEL_NAME = "storia/font-classify-onnx (EfficientNet-B3, ~3,500 Google Fonts)"
 
@@ -43,6 +44,7 @@ _DOWNLOAD_TIMEOUT = 30  # socket timeout (s): a stalled download fails, not hang
 
 _SESSION = None         # onnxruntime session (loaded once)
 _CONFIG: dict | None = None  # parsed model_config.yaml (classnames, input size)
+_LOCK = threading.Lock()  # one lazy init/download at a time (two jobs can overlap)
 
 
 def unload_models() -> None:
@@ -94,23 +96,25 @@ def _ensure_file(filename: str) -> Path:
 
 def _config() -> dict:
     global _CONFIG
-    if _CONFIG is None:
-        import yaml  # lazy (PyYAML, already a runtime dep)
+    with _LOCK:
+        if _CONFIG is None:
+            import yaml  # lazy (PyYAML, already a runtime dep)
 
-        with open(_ensure_file("model_config.yaml"), encoding="utf-8") as fh:
-            _CONFIG = yaml.safe_load(fh)
-    return _CONFIG
+            with open(_ensure_file("model_config.yaml"), encoding="utf-8") as fh:
+                _CONFIG = yaml.safe_load(fh)
+        return _CONFIG
 
 
 def _session():
     global _SESSION
-    if _SESSION is None:
-        import onnxruntime as ort  # lazy: heavy
+    with _LOCK:
+        if _SESSION is None:
+            import onnxruntime as ort  # lazy: heavy
 
-        path = _ensure_file("model.onnx")
-        _SESSION = ort.InferenceSession(str(path),
-                                        providers=["CPUExecutionProvider"])
-    return _SESSION
+            path = _ensure_file("model.onnx")
+            _SESSION = ort.InferenceSession(str(path),
+                                            providers=["CPUExecutionProvider"])
+        return _SESSION
 
 
 def _display_name(classname: str) -> tuple[str, str]:
@@ -136,15 +140,15 @@ def _preprocess(src: Path, size: int):
     import numpy as np
     from PIL import Image
 
-    with Image.open(src) as im:
-        im = im.convert("RGB")
-        if im.width > _MAX_SIDE or im.height > _MAX_SIDE:
-            im = im.crop((0, 0, min(im.width, _MAX_SIDE), min(im.height, _MAX_SIDE)))
-        scale = size / max(im.size)
-        im = im.resize((max(1, round(im.width * scale)),
-                        max(1, round(im.height * scale))), Image.LANCZOS)
-        canvas = Image.new("RGB", (size, size), (255, 255, 255))
-        canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
+    im = open_image(src)
+    im = flatten(im, contrast_bg(im))  # upright; transparency onto a contrasting bg
+    if im.width > _MAX_SIDE or im.height > _MAX_SIDE:
+        im = im.crop((0, 0, min(im.width, _MAX_SIDE), min(im.height, _MAX_SIDE)))
+    scale = size / max(im.size)
+    im = im.resize((max(1, round(im.width * scale)),
+                    max(1, round(im.height * scale))), Image.LANCZOS)
+    canvas = Image.new("RGB", (size, size), (255, 255, 255))
+    canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
     x = np.asarray(canvas, dtype=np.float32) / 255.0
     x = (x - np.asarray(_MEAN, dtype=np.float32)) / np.asarray(_STD, dtype=np.float32)
     return x.transpose(2, 0, 1)[None, ...]  # HWC -> 1CHW
