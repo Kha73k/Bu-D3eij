@@ -5,7 +5,7 @@ loader all shell out to ffmpeg/ffprobe. Rather than require a separate install,
 `ensure_ffmpeg()` uses a system ffmpeg if one is on PATH, otherwise downloads a
 pinned static Windows build once into the app cache (`~/.bud3eij/ffmpeg/bin/`) and
 prepends it to PATH for this process - after which the existing
-`shutil.which`/ffmpeg-python/yt-dlp code finds it unchanged.
+`shutil.which`/subprocess/yt-dlp code finds it unchanged.
 
 Nothing is bundled in the installer (mirrors the on-demand model downloads); the
 build is fetched from its original distributor (gyan.dev's GitHub mirror), so we

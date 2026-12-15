@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -42,13 +41,21 @@ if sys.platform == "win32":
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-import customtkinter as ctk
-from tkinterdnd2 import DND_FILES, TkinterDnD
+try:
+    import customtkinter as ctk
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError as _exc:  # partial install: pythonw would otherwise exit silently
+    print(f"Missing component: {_exc}", file=sys.stderr)
+    messagebox.showerror(
+        "Bu D3eij", "Some components are missing — run the Bu D3eij installer again.\n"
+        f"Details are in install.log in the install folder.\n\n({_exc})")
+    raise SystemExit(1)
 # Conversion / download / editing logic now lives in the bud3eij package; these
 # re-exports keep `app.<fn>` working for the CLI and headless tests.
 from bud3eij.formats import (  # noqa: F401
     AV_EXTS,
     CONVERSIONS,
+    Cancelled,
     ConversionError,
     DOC_EXTS,
     IMAGE_EXTS,
@@ -99,9 +106,12 @@ from bud3eij.sonara import (  # noqa: F401
     split_stems,
 )
 from bud3eij.stemplayer import StemPlayer  # noqa: F401
+from bud3eij import hardware
 from bud3eij.features import (  # noqa: F401
     available_features,
+    bg_tiers,
     feature_available,
+    marquee_tools,
     section_available,
 )
 from bud3eij.nexus import (  # noqa: F401
@@ -254,7 +264,7 @@ SURFACE_SOFT = ("#FBECEC", "#221A1B")  # subtle red-tinted hero / accent surface
 TEXT = ("#1A1416", "#F2E9EA")          # primary text
 SUN_GLYPH = "☀"   # ☀ shown while in Dark mode (click → Light)
 MOON_GLYPH = "☾"  # ☾ shown while in Light mode (click → Dark)
-APP_VERSION = "4.4.0"
+APP_VERSION = "4.5.0"
 
 # Extension -> file-type icon (assets/filetypes/<key>.png). Falls back to "default".
 EXT_ICON = {
@@ -264,6 +274,21 @@ EXT_ICON = {
     "bmp": "image", "gif": "image", "tiff": "image", "tif": "image",
     "mp4": "video", "mp3": "audio", "wav": "audio",
 }
+
+
+def heavy_ai_tools() -> list[str]:
+    """`hardware.NEEDS` keys of the installed tools that have hardware limits."""
+    mq = marquee_tools()
+    tools = ["omega"] if "Omega" in bg_tiers() else []
+    if "Upscaler" in mq:
+        tools += ["upscale_fast", "upscale_max"]
+    if "Image → Prompt" in mq:
+        tools.append("imageprompt")
+    if feature_available("vanguard"):
+        tools.append("vanguard")
+    if feature_available("sonara"):
+        tools.append("sonara")
+    return [t for t in tools if t in hardware.NEEDS]
 
 
 def icon_key_for_ext(ext: str) -> str:
@@ -466,7 +491,9 @@ class GradientButton(ctk.CTkFrame):
 
     def _on_press(self, _e):
         if self._enabled and not self._busy:
-            self._press = True
+            # A press proves the pointer is over the button, even if no <Enter>
+            # fired since a job re-enabled it (else the retry click is dead).
+            self._press = self._hover = True
 
     def _on_release(self, e):
         fire = self._press and self._hover and self._enabled and not self._busy
@@ -1061,6 +1088,8 @@ class ScrollArea(ctk.CTkFrame):
         self._width_after = None
         if self._pending_w is not None and self._pending_w != self._applied_w:
             self._flush_width()  # settle: apply the final width once
+        else:
+            self._schedule_sync()  # height-only resize: re-fit page + scrollbar
 
     def _flush_width(self):
         self._applied_w = self._pending_w
@@ -1129,6 +1158,12 @@ class ScrollArea(ctk.CTkFrame):
                     return
             except Exception:  # noqa: BLE001
                 pass
+        # CTkSliders take the wheel themselves (CTk 6): don't also scroll the page.
+        p = w
+        while isinstance(p, tk.Misc):
+            if isinstance(p, ctk.CTkSlider):
+                return
+            p = p.master
         self._canvas.yview_scroll(int(-event.delta / 120), "units")
 
 
@@ -1174,6 +1209,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self._vg_run = 0             # generation counter: Reset invalidates a run
         self._vg_detecting = False   # a Vanguard detect worker is in flight
         self._sn_run = 0             # generation counter for Sonara splits
+        # Other panels keep their counters as `_<panel>_run` attrs, created on
+        # first use by _next_run (see "per-panel run tokens").
+        self._inflight: set[str] = set()  # run attrs whose worker is still running
+        self._finishing_notes: dict = {}  # run attr -> status showing FINISHING_NOTE
+        self._batch_cancel: threading.Event | None = None  # set = a batch is running
+        threading.Thread(target=hardware.scan, daemon=True).start()  # warm the cache
         self._sn_tick_after = None   # playback-position updater after() handle
         self._sn_slider_drag = False # True while the tick loop writes the slider
         self._recent_dirty = True    # rebuild the Recent table only when changed
@@ -1769,8 +1810,26 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             value.grid(row=r, column=1, sticky="w", padx=(0, 18), pady=(top, 6))
             self.tools_values[label] = value
 
+        # This PC: the hardware scan + what each heavy AI tool can do here.
+        pc = ctk.CTkFrame(frame, fg_color=CARD_SOFT, corner_radius=12)
+        pc.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 12))
+        pc.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(pc, text="This PC", font=self._font(14, "semibold"), anchor="w",
+                     ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18,
+                            pady=(14, 4))
+        rows = [label for label, _ in hardware.report()]
+        rows += [hardware.NEEDS[t].label for t in heavy_ai_tools()]
+        for r, label in enumerate(rows, start=1):
+            ctk.CTkLabel(pc, text=label, font=self._font(12, "medium"), anchor="w",
+                         ).grid(row=r, column=0, sticky="nw", padx=(18, 12), pady=3)
+            value = ctk.CTkLabel(pc, text="", text_color=MUTED, anchor="w",
+                                 justify="left", wraplength=480)
+            value.grid(row=r, column=1, sticky="w", padx=(0, 18),
+                       pady=(3, 14 if r == len(rows) else 3))
+            self.tools_values[label] = value
+
         btns = ctk.CTkFrame(frame, fg_color="transparent")
-        btns.grid(row=2, column=0, sticky="w", padx=24, pady=(2, 12))
+        btns.grid(row=3, column=0, sticky="w", padx=24, pady=(2, 12))
         ctk.CTkButton(
             btns, text="Open history folder", width=170,
             command=lambda: self.open_folder(HISTORY_FILE),
@@ -1783,12 +1842,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             btns, text="Unload AI models", width=170,
             fg_color="gray50", hover_color="gray40", command=self._unload_models,
         ).grid(row=0, column=2)
+        self.tools_update_btn = ctk.CTkButton(
+            btns, text="Update downloaders", width=170,
+            fg_color="gray50", hover_color="gray40", command=self._update_downloaders,
+        )
+        self.tools_update_btn.grid(row=1, column=0, sticky="w", pady=(10, 0))
 
         self.tools_note = ctk.CTkLabel(
             frame, text="", text_color=MUTED, anchor="w", justify="left",
             wraplength=620,
         )
-        self.tools_note.grid(row=3, column=0, sticky="w", padx=24, pady=(0, 12))
+        self.tools_note.grid(row=4, column=0, sticky="w", padx=24, pady=(0, 12))
 
         self._refresh_tools()
         return frame
@@ -1797,14 +1861,23 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         """Recompute the Tools status rows (they go stale while the app runs)."""
         if not hasattr(self, "tools_values"):
             return
-        ffmpeg_ok = shutil.which("ffmpeg") is not None
+        from bud3eij.ffmpeg import have_ffmpeg  # system PATH or the cached copy
+
+        ffmpeg_ok = have_ffmpeg()
         self.tools_values["FFmpeg (audio / video)"].configure(
-            text="Available" if ffmpeg_ok else "Not found on PATH",
-            text_color=SUCCESS if ffmpeg_ok else WARNING,
+            text="Available" if ffmpeg_ok
+            else "Downloads automatically on first use (~109 MB)",
+            text_color=SUCCESS if ffmpeg_ok else MUTED,
         )
         self.tools_values["History"].configure(
             text=f"{len(self.history)} conversion(s) recorded")
         self.tools_values["Version"].configure(text=f"Bu D3eij {APP_VERSION}")
+        for label, value in hardware.report():
+            self.tools_values[label].configure(text=value)
+        for tool in heavy_ai_tools():
+            ok, text = hardware.verdict(tool)
+            self.tools_values[hardware.NEEDS[tool].label].configure(
+                text=f"{'✓' if ok else '✕'}  {text}", text_color=SUCCESS if ok else ERROR)
 
     def _unload_models(self):
         """Free the cached AI sessions (rembg, upscaler, detector, OCR, font ID)."""
@@ -1830,6 +1903,37 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.tools_note.configure(
             text="AI models unloaded — they'll reload automatically on next use.",
             text_color=SUCCESS)
+
+    def _update_downloaders(self):
+        """Upgrade yt-dlp in the app's own env (worker thread; needs a restart)."""
+        if self._active_jobs > 0:  # pip would swap yt_dlp under a running download
+            self.tools_note.configure(
+                text="Can't update while a job is running — try again when it finishes.",
+                text_color=WARNING)
+            return
+        self._job_started()
+        self.tools_update_btn.configure(state="disabled", text="Updating…")
+        self.tools_note.configure(
+            text="Updating the downloaders (yt-dlp)… this can take a minute.",
+            text_color=MUTED)
+        threading.Thread(target=self._update_dl_worker, daemon=True).start()
+
+    def _update_dl_worker(self):
+        try:
+            from bud3eij.youtube import update_downloader
+
+            self.after(0, self._update_dl_done, update_downloader(), None)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            self.after(0, self._update_dl_done, None, exc)
+
+    def _update_dl_done(self, msg: str | None, error: Exception | None):
+        self._job_finished()
+        self.tools_update_btn.configure(state="normal", text="Update downloaders")
+        if error:
+            self.tools_note.configure(text=f"✕  {error}", text_color=ERROR)
+        else:
+            self.tools_note.configure(text=f"✓  {msg}", text_color=SUCCESS)
 
     def _open_last_output(self):
         for entry in self.history:
@@ -2247,10 +2351,15 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self._make_labels_wrap(zone, (primary, secondary))
         return {"zone": zone, "icon": icon_label, "primary": primary, "secondary": secondary}
 
-    def _job_done(self, *, status_label, progress_bar, button,
-                  src, out, error) -> None:
+    def _job_done(self, *, run_attr: str, run: int, status_label, progress_bar,
+                  button, src, out, error) -> None:
         """Shared end-of-job UI: hide progress, re-enable, report, record history."""
-        self._job_finished()
+        if not self._job_current(run_attr, run):
+            # Cleared / replaced while it ran: record the result (it happened),
+            # but don't resurrect status/progress over the panel.
+            self.add_history(src, out, error is None, error or "")
+            return
+        self._fill_stop(progress_bar)
         progress_bar.stop()
         progress_bar.grid_remove()
         progress_bar.configure(mode="determinate")
@@ -2272,6 +2381,73 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             return "That's a folder — drop a single file."
         return "Please drop a single file."
 
+    # ---- per-panel run tokens (stale completions) -------------------------- #
+    # Each panel keeps a generation counter attr (`_mq_run`, `_sn_run`, …). A
+    # run captures its token at start; Clear or a new file advances the counter,
+    # so the run's completion still releases its job slot (and records history
+    # if it wrote a file) but leaves the panel's UI alone.
+    def _next_run(self, run_attr: str) -> int:
+        """Advance a panel's generation counter; any in-flight run goes stale."""
+        run = getattr(self, run_attr, 0) + 1
+        setattr(self, run_attr, run)
+        return run
+
+    def _job_current(self, run_attr: str, run: int) -> bool:
+        """Release a finished job's slot, THEN say if it's still the panel's run."""
+        self._job_finished()
+        self._inflight.discard(run_attr)
+        note = self._finishing_notes.pop(run_attr, None)
+        if note is not None and note.cget("text") == self.FINISHING_NOTE:
+            note.configure(text="The previous run has finished — ready to go again.",
+                           text_color=MUTED)
+        return run == getattr(self, run_attr, 0)
+
+    # One worker per panel: Clear / a new file detaches a run, but most can't be
+    # stopped mid model download/load, and two first-run loaders of the same
+    # tool race on the same files and VRAM — so a new run waits for it to end.
+    FINISHING_NOTE = ("The previous run is still finishing in the background — "
+                      "try again once it's done.")
+
+    def _start_run(self, run_attr: str) -> int:
+        """Start a panel's worker: take a job slot, mark it in flight, new token."""
+        self._job_started()
+        self._inflight.add(run_attr)
+        return self._next_run(run_attr)
+
+    def _still_finishing(self, run_attr: str, status) -> bool:
+        """True (and say so) while a detached run of this panel is still going."""
+        if run_attr not in self._inflight:
+            return False
+        status.configure(text=self.FINISHING_NOTE, text_color=WARNING)
+        self._finishing_notes[run_attr] = status
+        return True
+
+    def _hw_blocked(self, tool: str, status, *, cached: bool = True) -> bool:
+        """True (and say why in `status`) if this PC can't run `tool`."""
+        _, reason = hardware.assess(tool, cached=cached)
+        if reason:
+            status.configure(text=f"✕  {reason}", text_color=ERROR)
+        return reason is not None
+
+    def _tier_caption(self, label, blurb: str, tool: str | None) -> None:
+        """A quality-tier caption: its blurb, or why this PC can't run that tier."""
+        reason = hardware.assess(tool)[1] if tool in hardware.NEEDS else None
+        label.configure(text=f"⚠  {reason}" if reason else blurb,
+                        text_color=WARNING if reason else MUTED)
+
+    def _abandon_run(self, run_attr: str, button, progress=None) -> None:
+        """Detach a panel from its in-flight run (Clear, or a new file mid-run):
+        the run's completion is dropped, and the busy button / bar reset now."""
+        self._next_run(run_attr)
+        if getattr(button, "_busy", False):
+            button.stop_busy()
+        if progress is not None:
+            self._fill_stop(progress)
+            progress.stop()
+            progress.grid_remove()
+            progress.configure(mode="determinate")
+            progress.set(0)
+
     # ---- shared Clear / Reset plumbing ----------------------------------- #
     def _clear_button(self, parent, command, *, text="Clear", height=46,
                       width=96):
@@ -2282,19 +2458,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             border_width=2, border_color=RED, text_color=TEXT,
             hover_color=("#F1DDDD", "#2E2A2C"), command=command)
 
-    def _reset_image_tool(self, *, file_attr, icon_label, drop_icon, primary,
-                          secondary, primary_text, hint_text, button, status,
-                          status_text, progress=None, results=None) -> None:
+    def _reset_image_tool(self, *, run_attr, file_attr, icon_label, drop_icon,
+                          primary, secondary, primary_text, hint_text, button,
+                          status, status_text, progress=None, results=None) -> None:
         """Reset a drop-zone image/audio tool panel back to its initial state."""
+        self._abandon_run(run_attr, button, progress)
         setattr(self, file_attr, None)
         if icon_label is not None and drop_icon is not None:
             icon_label.configure(image=drop_icon)
         primary.configure(text=primary_text)
         secondary.configure(text=hint_text)
         button.configure(state="disabled")
-        if progress is not None:
-            progress.grid_remove()
-            progress.set(0)
         if results is not None:
             results.grid_remove()
         status.configure(text=status_text, text_color=MUTED)
@@ -2408,20 +2582,26 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _convert_done(self, src: Path, out: Path | None, error: Exception | None,
                       run: int):
-        if run != self._convert_run:
-            # The user hit Clear while this ran: record the result (it happened),
-            # but don't resurrect status/progress over the cleared form.
-            self._job_finished()
-            self.add_history(src, out, error is None, error or "")
-            return
-        self._job_done(status_label=self.status, progress_bar=self.progress,
-                       button=self.convert_btn, src=src, out=out, error=error)
+        self._job_done(run_attr="_convert_run", run=run, status_label=self.status,
+                       progress_bar=self.progress, button=self.convert_btn,
+                       src=src, out=out, error=error)
 
     # ---- batch actions --------------------------------------------------- #
+    def _batch_busy(self) -> bool:
+        """True (and says so) while a batch runs — the drop zone is locked."""
+        if self._batch_cancel is None:
+            return False
+        self.batch_status.configure(
+            text="A batch is running — Cancel it (or Clear) first.", text_color=WARNING)
+        return True
+
     def on_batch_drop(self, event):
-        self.set_batch(self._parse_drop(event))
+        if not self._batch_busy():
+            self.set_batch(self._parse_drop(event))
 
     def browse_batch(self):
+        if self._batch_busy():
+            return
         paths = self._ask_open_multiple("batch", title="Select files to convert")
         if paths:
             self.set_batch([Path(p) for p in paths])
@@ -2460,41 +2640,72 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self._batch_log("\nNo common target format. Try files of the same type.")
 
     def on_batch_convert(self):
+        if self._batch_cancel is not None:  # running: the button is Cancel
+            self._batch_cancel.set()  # the worker stops before its next file
+            self.batch_btn.configure(state="disabled")
+            self.batch_status.configure(text="Cancelling after the current file…",
+                                        text_color=MUTED)
+            return
         target = self.batch_to.get()
         if target in ("-", "") or not self.batch_files:
             return
+        run = self._next_run("_batch_run")
+        self._batch_cancel = cancel = threading.Event()
         self._job_started()
-        self.batch_btn.configure(state="disabled")
+        self.batch_btn.configure(text=" Cancel")
+        self.batch_to.configure(state="disabled")
         self.batch_progress.set(0)
-        self.batch_status.configure(text=f"0 / {len(self.batch_files)} processed")
+        self.batch_status.configure(text=f"0 / {len(self.batch_files)} processed",
+                                    text_color=MUTED)
         self._batch_clear_log()
         files = list(self.batch_files)
         threading.Thread(
-            target=self._batch_worker, args=(files, target, self.batch_export_dir),
-            daemon=True,
+            target=self._batch_worker,
+            args=(files, target, self.batch_export_dir, run, cancel), daemon=True,
         ).start()
 
-    def _batch_worker(self, files: list[Path], target: str, out_dir: Path | None):
+    def _batch_worker(self, files: list[Path], target: str, out_dir: Path | None,
+                      run: int, cancel: threading.Event):
         total = len(files)
+        ok = failed = 0
         for i, p in enumerate(files, start=1):
+            if cancel.is_set():
+                break
             try:
                 out = convert_file(p, target, out_dir)
-                self.after(0, self._batch_log, f"OK   {p.name} -> {out.name}")
+                ok += 1
+                line = f"OK   {p.name} -> {out.name}"
                 # Marshal history updates to the main thread (self.history is shared
                 # with the UI; mutating it off-thread can race with _refresh_recent).
+                # History is recorded even if the run went stale (it happened).
                 self.after(0, self.add_history, p, out, True)
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()
-                self.after(0, self._batch_log, f"FAIL {p.name}: {exc}")
+                failed += 1
+                line = f"FAIL {p.name}: {exc}"
                 self.after(0, self.add_history, p, None, False, exc)
-            self.after(0, self.batch_progress.set, i / total)
-            self.after(0, self._batch_count, i, total)
-        self.after(0, self._job_finished)
-        self.after(0, lambda: self.batch_btn.configure(state="normal"))
-        self.after(0, self._batch_log, f"\nDone: {total} file(s) processed.")
+            self.after(0, self._batch_step, run, line, i, total)
+        self.after(0, self._batch_done, run, ok, failed, total)
 
-    def _batch_count(self, done: int, total: int):
+    def _batch_step(self, run: int, line: str, done: int, total: int):
+        if run != getattr(self, "_batch_run", 0):
+            return  # Cleared while running: leave the reset panel alone
+        self._batch_log(line)
+        self.batch_progress.set(done / total)
         self.batch_status.configure(text=f"{done} / {total} processed")
+
+    def _batch_done(self, run: int, ok: int, failed: int, total: int):
+        if not self._job_current("_batch_run", run):
+            return
+        self._batch_cancel = None
+        self.batch_btn.configure(text=" Convert All", state="normal")
+        self.batch_to.configure(state="normal")
+        skipped = total - ok - failed
+        summary = (f"{'Cancelled' if skipped else 'Done'}: {ok} converted, "
+                   f"{failed} failed" + (f", {skipped} skipped" if skipped else ""))
+        self._batch_log(f"\n{summary}.")
+        self.batch_status.configure(
+            text=summary, text_color=WARNING if failed or skipped else SUCCESS)
 
     def _batch_clear_log(self):
         self.batch_list.configure(state="normal")
@@ -2508,12 +2719,16 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.batch_list.configure(state="disabled")
 
     def reset_batch(self):
+        self._next_run("_batch_run")  # a running batch's updates are now stale
+        if self._batch_cancel is not None:
+            self._batch_cancel.set()  # …and it stops before its next file
+            self._batch_cancel = None
         self.batch_files = []
         self.batch_primary.configure(text="Drop multiple files here")
         self.batch_label.configure(text="or click to browse")
         self.batch_to.configure(values=["-"], state="disabled")
         self.batch_to.set("-")
-        self.batch_btn.configure(state="disabled")
+        self.batch_btn.configure(text=" Convert All", state="disabled")
         self._batch_clear_log()
         self.batch_progress.set(0)
         self.batch_status.configure(text="", text_color=MUTED)
@@ -2542,6 +2757,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         ctk.CTkLabel(opts, text="Format:").grid(row=0, column=0, padx=(0, 10))
         self.yt_format = ctk.CTkSegmentedButton(
             opts, values=["MP4", "MP3"], selected_color=RED, selected_hover_color=RED_HOVER,
+            command=self._on_yt_format,
         )
         self.yt_format.set("MP4")
         self.yt_format.grid(row=0, column=1)
@@ -2549,8 +2765,18 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             opts, text="MP4 = video · MP3 = audio (192 kbps)", text_color=MUTED,
         ).grid(row=0, column=2, padx=(14, 0))
 
+        compat = ctk.CTkFrame(card, fg_color="transparent")
+        compat.grid(row=3, column=0, sticky="w", padx=18, pady=(0, 6))
+        self.yt_compat = ctk.CTkSwitch(compat, text="Compatible (H.264)",
+                                       onvalue=True, offvalue=False)
+        self.yt_compat.grid(row=0, column=0)
+        ctk.CTkLabel(
+            compat, text="MP4 only · plays in any player, may be lower resolution",
+            text_color=MUTED,
+        ).grid(row=0, column=1, padx=(14, 0))
+
         btnrow = ctk.CTkFrame(card, fg_color="transparent")
-        btnrow.grid(row=3, column=0, sticky="ew", padx=18, pady=(2, 10))
+        btnrow.grid(row=4, column=0, sticky="ew", padx=18, pady=(2, 10))
         btnrow.grid_columnconfigure(0, weight=1)
         self.yt_btn = GradientButton(
             btnrow, text="Download", height=46, icon="download",
@@ -2571,17 +2797,25 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.yt_status.grid(row=3, column=0, sticky="w", padx=24, pady=(4, 16))
         return frame
 
+    def _on_yt_format(self, fmt: str):
+        self.yt_compat.configure(state="normal" if fmt == "MP4" else "disabled")
+
     def on_youtube_download(self):
+        if self.yt_btn._busy:  # Enter in the URL field bypasses the button's guard
+            return
         url = self.yt_url.get().strip()
         if not url:
             self.yt_status.configure(text="Please paste a video URL.", text_color=WARNING)
             return
+        if self._still_finishing("_yt_run", self.yt_status):
+            return
         fmt = self.yt_format.get().lower()
+        compatible = fmt == "mp4" and bool(self.yt_compat.get())
         folder = self._ask_dir("youtube", "Choose where to save the download")
         if not folder:
             self.yt_status.configure(text="Download cancelled (no folder chosen).", text_color=MUTED)
             return
-        self._job_started()
+        run = self._start_run("_yt_run")
         self._yt_last_ui = 0.0
         self.yt_btn.configure(state="disabled")
         self.yt_btn.start_busy()
@@ -2590,18 +2824,22 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.yt_progress.set(0)
         self.yt_status.configure(text=f"Starting {fmt.upper()} download…", text_color=MUTED)
         threading.Thread(
-            target=self._youtube_worker, args=(url, fmt, folder), daemon=True
+            target=self._youtube_worker, args=(url, fmt, folder, compatible, run),
+            daemon=True,
         ).start()
 
-    def _youtube_worker(self, url: str, fmt: str, folder: str):
+    def _youtube_worker(self, url: str, fmt: str, folder: str, compatible: bool,
+                        run: int):
         try:
-            out = download_youtube(url, fmt, folder, progress_hook=self._yt_hook)
-            self.after(0, self._youtube_done, url, out, None)
+            out = download_youtube(url, fmt, folder,
+                                   progress_hook=lambda d: self._yt_hook(d, run),
+                                   compatible=compatible)
+            self.after(0, self._youtube_done, url, out, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._youtube_done, url, None, exc)
+            self.after(0, self._youtube_done, url, None, exc, run)
 
-    def _yt_hook(self, d: dict):
+    def _yt_hook(self, d: dict, run: int):
         # Runs on the worker thread; marshal everything to the UI thread.
         # yt-dlp fires this per network block — throttle, or hundreds of queued
         # after(0) UI updates per second choke the Tk event loop.
@@ -2615,13 +2853,15 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             done = d.get("downloaded_bytes") or 0
             if total:
                 self.after(0, self._yt_progress_set, done / total,
-                           f"Downloading… {int(done / total * 100)}%")
+                           f"Downloading… {int(done / total * 100)}%", run)
             else:
-                self.after(0, self._yt_progress_set, None, "Downloading…")
+                self.after(0, self._yt_progress_set, None, "Downloading…", run)
         elif status == "finished":
-            self.after(0, self._yt_progress_set, 1.0, "Processing with ffmpeg…")
+            self.after(0, self._yt_progress_set, 1.0, "Processing with ffmpeg…", run)
 
-    def _yt_progress_set(self, frac, text):
+    def _yt_progress_set(self, frac, text, run: int):
+        if run != getattr(self, "_yt_run", 0):
+            return  # Cleared while downloading
         if frac is None:
             if self.yt_progress.cget("mode") != "indeterminate":
                 self.yt_progress.configure(mode="indeterminate")
@@ -2634,15 +2874,19 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if text:
             self.yt_status.configure(text=text, text_color=MUTED)
 
-    def _youtube_done(self, url: str, out: Path | None, error: Exception | None):
-        self._job_done(status_label=self.yt_status, progress_bar=self.yt_progress,
-                       button=self.yt_btn, src=url, out=out, error=error)
+    def _youtube_done(self, url: str, out: Path | None, error: Exception | None,
+                      run: int):
+        self._job_done(run_attr="_yt_run", run=run, status_label=self.yt_status,
+                       progress_bar=self.yt_progress, button=self.yt_btn,
+                       src=url, out=out, error=error)
 
     def reset_youtube(self):
+        self._abandon_run("_yt_run", self.yt_btn, self.yt_progress)
+        self.yt_btn.configure(state="normal")
         self.yt_url.delete(0, "end")
         self.yt_format.set("MP4")
-        self.yt_progress.grid_remove()
-        self.yt_progress.set(0)
+        self.yt_compat.deselect()
+        self._on_yt_format("MP4")
         self.yt_status.configure(text="Paste a video link to begin.", text_color=MUTED)
 
     # ---- TikTok (yt-dlp) view --------------------------------------------- #
@@ -2675,9 +2919,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         ctk.CTkLabel(
             opts, text="Media = video or photos (auto) · MP3 = just the sound", text_color=MUTED,
         ).grid(row=0, column=2, padx=(14, 0))
+        ctk.CTkLabel(
+            card, text="Links are resolved through the third-party service tikwm.com.",
+            text_color=MUTED, anchor="w", justify="left", wraplength=620,
+        ).grid(row=3, column=0, sticky="w", padx=18, pady=(0, 6))
 
         btnrow = ctk.CTkFrame(card, fg_color="transparent")
-        btnrow.grid(row=3, column=0, sticky="ew", padx=18, pady=(2, 10))
+        btnrow.grid(row=4, column=0, sticky="ew", padx=18, pady=(2, 10))
         btnrow.grid_columnconfigure(0, weight=1)
         self.tt_btn = GradientButton(
             btnrow, text="Download", height=46, icon="download",
@@ -2699,16 +2947,20 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         return frame
 
     def on_tiktok_download(self):
+        if self.tt_btn._busy:  # Enter in the URL field bypasses the button's guard
+            return
         url = self.tt_url.get().strip()
         if not url:
             self.tt_status.configure(text="Please paste a TikTok URL.", text_color=WARNING)
+            return
+        if self._still_finishing("_tt_run", self.tt_status):
             return
         mode = "mp3" if self.tt_mode.get() == "MP3" else "media"
         folder = self._ask_dir("tiktok", "Choose where to save the download")
         if not folder:
             self.tt_status.configure(text="Download cancelled (no folder chosen).", text_color=MUTED)
             return
-        self._job_started()
+        run = self._start_run("_tt_run")
         self._tt_last_ui = 0.0
         self.tt_btn.configure(state="disabled")
         self.tt_btn.start_busy()
@@ -2718,18 +2970,19 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         label = "MP3" if mode == "mp3" else "media"
         self.tt_status.configure(text=f"Starting {label} download…", text_color=MUTED)
         threading.Thread(
-            target=self._tiktok_worker, args=(url, mode, folder), daemon=True
+            target=self._tiktok_worker, args=(url, mode, folder, run), daemon=True
         ).start()
 
-    def _tiktok_worker(self, url: str, mode: str, folder: str):
+    def _tiktok_worker(self, url: str, mode: str, folder: str, run: int):
         try:
-            out = download_tiktok(url, mode, folder, progress_hook=self._tt_hook)
-            self.after(0, self._tiktok_done, url, out, None)
+            out = download_tiktok(url, mode, folder,
+                                  progress_hook=lambda d: self._tt_hook(d, run))
+            self.after(0, self._tiktok_done, url, out, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._tiktok_done, url, None, exc)
+            self.after(0, self._tiktok_done, url, None, exc, run)
 
-    def _tt_hook(self, d: dict):
+    def _tt_hook(self, d: dict, run: int):
         # Worker thread — marshal to UI, throttled (yt-dlp fires per network block).
         status = d.get("status")
         if status == "downloading":
@@ -2741,13 +2994,15 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             done = d.get("downloaded_bytes") or 0
             if total:
                 self.after(0, self._tt_progress_set, done / total,
-                           f"Downloading… {int(done / total * 100)}%")
+                           f"Downloading… {int(done / total * 100)}%", run)
             else:
-                self.after(0, self._tt_progress_set, None, "Downloading…")
+                self.after(0, self._tt_progress_set, None, "Downloading…", run)
         elif status == "finished":
-            self.after(0, self._tt_progress_set, 1.0, "Processing…")
+            self.after(0, self._tt_progress_set, 1.0, "Processing…", run)
 
-    def _tt_progress_set(self, frac, text):
+    def _tt_progress_set(self, frac, text, run: int):
+        if run != getattr(self, "_tt_run", 0):
+            return  # Cleared while downloading
         if frac is None:
             if self.tt_progress.cget("mode") != "indeterminate":
                 self.tt_progress.configure(mode="indeterminate")
@@ -2760,15 +3015,16 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if text:
             self.tt_status.configure(text=text, text_color=MUTED)
 
-    def _tiktok_done(self, url: str, out, error: Exception | None):
-        self._job_done(status_label=self.tt_status, progress_bar=self.tt_progress,
-                       button=self.tt_btn, src=url, out=out, error=error)
+    def _tiktok_done(self, url: str, out, error: Exception | None, run: int):
+        self._job_done(run_attr="_tt_run", run=run, status_label=self.tt_status,
+                       progress_bar=self.tt_progress, button=self.tt_btn,
+                       src=url, out=out, error=error)
 
     def reset_tiktok(self):
+        self._abandon_run("_tt_run", self.tt_btn, self.tt_progress)
+        self.tt_btn.configure(state="normal")
         self.tt_url.delete(0, "end")
         self.tt_mode.set("Media")
-        self.tt_progress.grid_remove()
-        self.tt_progress.set(0)
         self.tt_status.configure(text="Paste a TikTok link to begin.", text_color=MUTED)
 
     # ---- marquee (image editing) view ------------------------------------ #
@@ -2777,21 +3033,18 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         frame.grid_columnconfigure(0, weight=1)
         frame.grid_rowconfigure(2, weight=1)
         self._section_header(
-            frame, "Marquee",
-            "Image editing — remove backgrounds, upscale, describe an image, "
-            "or turn it into ASCII art.",
+            frame, "Marquee", "Image editing — pick a tool below.",
         )
 
-        # ---- tool switcher ----
+        # ---- tool switcher (only the tools whose deps are installed) ----
+        tools = marquee_tools()
         switch = ctk.CTkFrame(frame, fg_color="transparent")
         switch.grid(row=1, column=0, sticky="w", padx=24, pady=(2, 6))
         self.mq_tool = ctk.CTkSegmentedButton(
-            switch,
-            values=["Background Remover", "Upscaler", "Image → Prompt", "ASCII Art"],
-            command=self._show_mq_tool,
+            switch, values=tools, command=self._show_mq_tool,
             selected_color=RED, selected_hover_color=RED_HOVER,
         )
-        self.mq_tool.set("Background Remover")
+        self.mq_tool.set(tools[0])
         self.mq_tool.grid(row=0, column=0)
 
         # ---- tool panels (only one shown at a time) ----
@@ -2799,15 +3052,16 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         container.grid(row=2, column=0, sticky="nsew")
         container.grid_columnconfigure(0, weight=1)
         container.grid_rowconfigure(0, weight=1)
-        self.mq_panels = {
-            "Background Remover": self._build_mq_bgremover(container),
-            "Upscaler": self._build_mq_upscaler(container),
-            "Image → Prompt": self._build_mq_imageprompt(container),
-            "ASCII Art": self._build_mq_ascii(container),
+        builders = {
+            "Background Remover": self._build_mq_bgremover,
+            "Upscaler": self._build_mq_upscaler,
+            "Image → Prompt": self._build_mq_imageprompt,
+            "ASCII Art": self._build_mq_ascii,
         }
+        self.mq_panels = {t: builders[t](container) for t in tools}
         for p in self.mq_panels.values():
             p.grid(row=0, column=0, sticky="nsew")
-        self._show_mq_tool("Background Remover")
+        self._show_mq_tool(tools[0])
         return frame
 
     def _show_mq_tool(self, name: str):
@@ -2843,17 +3097,20 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         qual.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 2))
         ctk.CTkLabel(qual, text="QUALITY", font=self._font(11, "medium"),
                      text_color=MUTED).grid(row=0, column=0, padx=(0, 12))
+        tiers = bg_tiers()  # only the tiers whose deps are installed
+        tier = DEFAULT_BG_TIER if DEFAULT_BG_TIER in tiers else tiers[0]
         self.mq_model = ctk.CTkSegmentedButton(
-            qual, values=list(BG_MODELS), command=self._on_mq_model_change,
+            qual, values=tiers, command=self._on_mq_model_change,
             selected_color=RED, selected_hover_color=RED_HOVER,
         )
-        self.mq_model.set(DEFAULT_BG_TIER)
+        self.mq_model.set(tier)
         self.mq_model.grid(row=0, column=1)
         self.mq_model_caption = ctk.CTkLabel(
-            card, text=BG_MODELS[DEFAULT_BG_TIER][1], text_color=MUTED,
+            card, text=BG_MODELS[tier][1], text_color=MUTED,
             anchor="w", justify="left", wraplength=620,
         )
         self.mq_model_caption.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
+        self._on_mq_model_change(tier)
 
         btnrow = ctk.CTkFrame(card, fg_color="transparent")
         btnrow.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 10))
@@ -2898,7 +3155,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         card.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 12))
         card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            card, text="AI super-resolution (Real-ESRGAN) for clean, sharp detail, then "
+            card, text="AI super-resolution (UltraSharp V2) for clean, sharp detail, then "
                        "fit to the exact resolution — pad with bars, or crop to fill.",
             text_color=MUTED, anchor="w", justify="left", wraplength=620,
         ).grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 8))
@@ -2919,6 +3176,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             anchor="w", justify="left", wraplength=620,
         )
         self.up_model_caption.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 10))
+        self._on_up_model_change(DEFAULT_UPSCALE_TIER)
 
         # target resolution + fit selectors
         res = ctk.CTkFrame(card, fg_color="transparent")
@@ -3050,6 +3308,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             wraplength=620, justify="left", anchor="w",
         )
         self.ip_status.grid(row=4, column=0, sticky="w", padx=24, pady=(2, 10))
+        self._hw_blocked("imageprompt", self.ip_status)
         return panel
 
     # ---- marquee: ASCII art panel ---------------------------------------- #
@@ -3147,14 +3406,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         return panel
 
     # ---- marquee actions ------------------------------------------------- #
-    def _set_image_file(self, path: Path, *, icon_label, default_icon, primary,
-                        secondary, button, status, detail: str,
-                        ready_text: str) -> Path | None:
+    def _set_image_file(self, path: Path, *, run_attr: str, progress, icon_label,
+                        default_icon, primary, secondary, button, status,
+                        detail: str, ready_text: str) -> Path | None:
         """Shared validation/preview for the image tools (path must exist).
 
         Returns the path if it's a usable image, else None — the labels,
-        button state and status are updated either way.
+        button state and status are updated either way. A run still going on
+        the previous file is abandoned (its result would describe that file).
         """
+        if button._busy:
+            self._abandon_run(run_attr, button, progress)
         ext = detect_format(path)
         primary.configure(text=path.name)
         if ext not in IMAGE_EXTS:
@@ -3179,8 +3441,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
     ]
 
     def _on_mq_model_change(self, tier: str):
-        blurb = BG_MODELS.get(tier, ("", ""))[1]
-        self.mq_model_caption.configure(text=blurb)
+        self._tier_caption(self.mq_model_caption, BG_MODELS.get(tier, ("", ""))[1],
+                           "omega" if tier == "Omega" else None)
 
     def on_marquee_drop(self, event):
         paths = self._parse_drop(event)
@@ -3202,7 +3464,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         except OSError:
             size = "?"
         self.marquee_file = self._set_image_file(
-            path, icon_label=self.mq_icon_label, default_icon=self.mq_drop_icon,
+            path, run_attr="_mq_run", progress=self.mq_progress,
+            icon_label=self.mq_icon_label, default_icon=self.mq_drop_icon,
             primary=self.mq_primary, secondary=self.mq_secondary,
             button=self.mq_btn, status=self.mq_status,
             detail=f"Image  ·  {size}",
@@ -3212,6 +3475,10 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
     def on_marquee_remove(self):
         src = self.marquee_file
         if not src:
+            return
+        if self._still_finishing("_mq_run", self.mq_status):
+            return
+        if self.mq_model.get() == "Omega" and self._hw_blocked("omega", self.mq_status):
             return
         out = self._ask_save(
             "marquee_save",
@@ -3226,7 +3493,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         tier = self.mq_model.get() or DEFAULT_BG_TIER
         model = BG_MODELS.get(tier, BG_MODELS[DEFAULT_BG_TIER])[0]
-        self._job_started()
+        run = self._start_run("_mq_run")
         self.mq_btn.configure(state="disabled")
         self.mq_btn.start_busy()
         self.mq_progress.grid()
@@ -3237,26 +3504,27 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             text_color=MUTED,
         )
         threading.Thread(
-            target=self._marquee_worker, args=(src, Path(out), model), daemon=True
+            target=self._marquee_worker, args=(src, Path(out), model, run), daemon=True
         ).start()
 
-    def _marquee_worker(self, src: Path, out: Path, model: str):
+    def _marquee_worker(self, src: Path, out: Path, model: str, run: int):
         try:
             # overwrite=True: the save dialog already confirmed replacing `out`.
             result = remove_background(src, out, model, overwrite=True)
-            self.after(0, self._marquee_done, src, result, None)
+            self.after(0, self._marquee_done, src, result, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._marquee_done, src, None, exc)
+            self.after(0, self._marquee_done, src, None, exc, run)
 
-    def _marquee_done(self, src: Path, out: Path | None, error: Exception | None):
-        self._fill_stop(self.mq_progress)
-        self._job_done(status_label=self.mq_status, progress_bar=self.mq_progress,
-                       button=self.mq_btn, src=src, out=out, error=error)
+    def _marquee_done(self, src: Path, out: Path | None, error: Exception | None,
+                      run: int):
+        self._job_done(run_attr="_mq_run", run=run, status_label=self.mq_status,
+                       progress_bar=self.mq_progress, button=self.mq_btn,
+                       src=src, out=out, error=error)
 
     def reset_marquee(self):
         self._reset_image_tool(
-            file_attr="marquee_file", icon_label=self.mq_icon_label,
+            run_attr="_mq_run", file_attr="marquee_file", icon_label=self.mq_icon_label,
             drop_icon=self.mq_drop_icon, primary=self.mq_primary,
             secondary=self.mq_secondary, primary_text="Drag & drop an image here",
             hint_text="or click to browse", button=self.mq_btn,
@@ -3295,7 +3563,9 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
     UPSCALE_FITS = {"Pad": "letterbox", "Crop": "crop"}  # label -> upscale_image fit
 
     def _on_up_model_change(self, tier: str):
-        self.up_model_caption.configure(text=UPSCALE_MODELS.get(tier, ("", "", ""))[2])
+        self._tier_caption(self.up_model_caption,
+                           UPSCALE_MODELS.get(tier, ("", "", ""))[2],
+                           f"upscale_{tier.lower()}")
 
     def on_upscale_drop(self, event):
         paths = self._parse_drop(event)
@@ -3317,11 +3587,15 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             from PIL import Image
 
             with Image.open(path) as im:
-                dims = f"{im.width}×{im.height}"
+                w, h = im.size
+                if im.getexif().get(0x0112) in (5, 6, 7, 8):  # rotated 90°: upright is h×w
+                    w, h = h, w
+                dims = f"{w}×{h}"
         except Exception:  # noqa: BLE001
             pass
         self.upscale_file = self._set_image_file(
-            path, icon_label=self.up_icon_label, default_icon=self.up_drop_icon,
+            path, run_attr="_up_run", progress=self.up_progress,
+            icon_label=self.up_icon_label, default_icon=self.up_drop_icon,
             primary=self.up_primary, secondary=self.up_secondary,
             button=self.up_btn, status=self.up_status,
             detail=f"{dims} source",
@@ -3332,8 +3606,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         src = self.upscale_file
         if not src:
             return
+        if self._still_finishing("_up_run", self.up_status):
+            return
         target = self.up_target.get() or DEFAULT_TARGET
         tier = self.up_model.get() or DEFAULT_UPSCALE_TIER
+        if self._hw_blocked(f"upscale_{tier.lower()}", self.up_status):
+            return
         fit = self.UPSCALE_FITS.get(self.up_fit.get(), "letterbox")
         out = self._ask_save(
             "upscale_save",
@@ -3347,7 +3625,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.up_status.configure(
                 text="Cancelled (no save location chosen).", text_color=MUTED)
             return
-        self._job_started()
+        run = self._start_run("_up_run")
         self.up_btn.configure(state="disabled")
         self.up_btn.start_busy()
         self.up_progress.grid()
@@ -3360,36 +3638,45 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             text_color=MUTED,
         )
         threading.Thread(
-            target=self._upscale_worker, args=(src, Path(out), target, tier, fit),
+            target=self._upscale_worker, args=(src, Path(out), target, tier, fit, run),
             daemon=True,
         ).start()
 
-    def _upscale_worker(self, src: Path, out: Path, target: str, tier: str, fit: str):
+    def _upscale_worker(self, src: Path, out: Path, target: str, tier: str, fit: str,
+                        run: int):
         def on_progress(frac: float):
-            self.after(0, self._set_up_progress, frac, target, tier)
+            if run != self._up_run:  # Cleared / new file: stop at the next tile
+                raise Cancelled("Upscale cancelled.")
+            self.after(0, self._set_up_progress, frac, target, tier, run)
 
         try:
             # overwrite=True: the save dialog already confirmed replacing `out`.
             result = upscale_image(src, out, target, tier, fit=fit,
                                    progress=on_progress, overwrite=True)
-            self.after(0, self._upscale_done, src, result, None)
+            self.after(0, self._upscale_done, src, result, None, run)
+        except Cancelled:
+            self.after(0, self._job_current, "_up_run", run)  # silent stop: nothing saved
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._upscale_done, src, None, exc)
+            self.after(0, self._upscale_done, src, None, exc, run)
 
-    def _set_up_progress(self, frac: float, target: str, tier: str):
+    def _set_up_progress(self, frac: float, target: str, tier: str, run: int):
         """Drive the real filling bar + live percentage from the worker's hook."""
+        if run != self._up_run:
+            return
         self.up_progress.set(max(0.0, min(1.0, frac)))
         self.up_status.configure(
             text=f"Upscaling to {target} with {tier}…  {int(frac * 100)}%", text_color=MUTED)
 
-    def _upscale_done(self, src: Path, out: Path | None, error: Exception | None):
-        self._job_done(status_label=self.up_status, progress_bar=self.up_progress,
-                       button=self.up_btn, src=src, out=out, error=error)
+    def _upscale_done(self, src: Path, out: Path | None, error: Exception | None,
+                      run: int):
+        self._job_done(run_attr="_up_run", run=run, status_label=self.up_status,
+                       progress_bar=self.up_progress, button=self.up_btn,
+                       src=src, out=out, error=error)
 
     def reset_upscale(self):
         self._reset_image_tool(
-            file_attr="upscale_file", icon_label=self.up_icon_label,
+            run_attr="_up_run", file_attr="upscale_file", icon_label=self.up_icon_label,
             drop_icon=self.up_drop_icon, primary=self.up_primary,
             secondary=self.up_secondary,
             primary_text="Drag & drop a low-res image here",
@@ -3418,7 +3705,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                      text_color=WARNING)
             return
         self.iprompt_file = self._set_image_file(
-            path, icon_label=self.ip_icon_label, default_icon=self.ip_drop_icon,
+            path, run_attr="_ip_run", progress=self.ip_progress,
+            icon_label=self.ip_icon_label, default_icon=self.ip_drop_icon,
             primary=self.ip_primary, secondary=self.ip_secondary,
             button=self.ip_btn, status=self.ip_status, detail="Image",
             ready_text=f"Ready to describe {path.name}",
@@ -3428,8 +3716,14 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         src = self.iprompt_file
         if not src:
             return
+        if self._still_finishing("_ip_run", self.ip_status):
+            return
+        from bud3eij.imageprompt import model_is_cached as ip_model_cached
+
+        if self._hw_blocked("imageprompt", self.ip_status, cached=ip_model_cached()):
+            return
         mode = self.ip_mode.get() or DEFAULT_PROMPT_MODE
-        self._job_started()
+        run = self._start_run("_ip_run")
         self.ip_btn.configure(state="disabled")
         self.ip_btn.start_busy()
         self.ip_progress.grid()
@@ -3438,20 +3732,22 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             text="Describing the image… (the first run downloads the model once, "
                  "then loads it — slower)",
             text_color=MUTED)
-        threading.Thread(target=self._ip_worker, args=(src, mode),
+        threading.Thread(target=self._ip_worker, args=(src, mode, run),
                          daemon=True).start()
 
-    def _ip_worker(self, src: Path, mode: str):
+    def _ip_worker(self, src: Path, mode: str, run: int):
         try:
             text = image_to_prompt(src, mode=mode)
-            self.after(0, self._ip_done, src, text, None)
+            self.after(0, self._ip_done, src, text, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._ip_done, src, None, exc)
+            self.after(0, self._ip_done, src, None, exc, run)
 
-    def _ip_done(self, src: Path, text: str | None, error: Exception | None):
+    def _ip_done(self, src: Path, text: str | None, error: Exception | None,
+                 run: int):
+        if not self._job_current("_ip_run", run):
+            return
         self._fill_stop(self.ip_progress)
-        self._job_finished()
         self.ip_progress.grid_remove()
         self.ip_progress.set(0)
         self.ip_btn.configure(state="normal")
@@ -3489,7 +3785,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.ip_out.delete("1.0", "end")
         self.ip_out.configure(state="disabled")
         self._reset_image_tool(
-            file_attr="iprompt_file", icon_label=self.ip_icon_label,
+            run_attr="_ip_run", file_attr="iprompt_file", icon_label=self.ip_icon_label,
             drop_icon=self.ip_drop_icon, primary=self.ip_primary,
             secondary=self.ip_secondary, primary_text="Drag & drop an image here",
             hint_text="or click to browse  ·  JPG · PNG · WEBP · BMP · GIF · TIFF",
@@ -3514,7 +3810,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                       text_color=WARNING)
             return
         self.ascii_file = self._set_image_file(
-            path, icon_label=self.asc_icon_label, default_icon=self.asc_drop_icon,
+            path, run_attr="_asc_run", progress=self.asc_progress,
+            icon_label=self.asc_icon_label, default_icon=self.asc_drop_icon,
             primary=self.asc_primary, secondary=self.asc_secondary,
             button=self.asc_btn, status=self.asc_status, detail="Image",
             ready_text=f"Ready to convert {path.name} to ASCII",
@@ -3530,26 +3827,29 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             width = 120
         invert = bool(self.asc_invert.get())
         self._asc_opts = {"width": width, "invert": invert}
+        run = self._next_run("_asc_run")
         self._job_started()
         self.asc_btn.configure(state="disabled")
         self.asc_btn.start_busy()
         self.asc_progress.grid()
         self._fill_start(self.asc_progress)
         self.asc_status.configure(text="Converting to ASCII…", text_color=MUTED)
-        threading.Thread(target=self._asc_worker, args=(src, width, invert),
+        threading.Thread(target=self._asc_worker, args=(src, width, invert, run),
                          daemon=True).start()
 
-    def _asc_worker(self, src: Path, width: int, invert: bool):
+    def _asc_worker(self, src: Path, width: int, invert: bool, run: int):
         try:
             text = image_to_ascii(src, width=width, invert=invert)
-            self.after(0, self._asc_done, src, text, None)
+            self.after(0, self._asc_done, src, text, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._asc_done, src, None, exc)
+            self.after(0, self._asc_done, src, None, exc, run)
 
-    def _asc_done(self, src: Path, text: str | None, error: Exception | None):
+    def _asc_done(self, src: Path, text: str | None, error: Exception | None,
+                  run: int):
+        if not self._job_current("_asc_run", run):
+            return
         self._fill_stop(self.asc_progress)
-        self._job_finished()
         self.asc_progress.grid_remove()
         self.asc_progress.set(0)
         self.asc_btn.configure(state="normal")
@@ -3595,29 +3895,32 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.asc_status.configure(text="Saving…", text_color=MUTED)
         threading.Thread(
             target=self._asc_save_worker,
-            args=(src, Path(out), opts["width"], opts["invert"], color),
+            args=(src, Path(out), opts["width"], opts["invert"], color,
+                  self._asc_run),
             daemon=True).start()
 
     def _asc_save_worker(self, src: Path, out: Path, width: int, invert: bool,
-                         color: bool):
+                         color: bool, run: int):
         try:
             # overwrite=True: the save dialog already confirmed replacing `out`.
             result = save_ascii(src, out, width=width, invert=invert, color=color,
                                 overwrite=True)
-            self.after(0, self._asc_save_done, src, result, None)
+            self.after(0, self._asc_save_done, src, result, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._asc_save_done, src, None, exc)
+            self.after(0, self._asc_save_done, src, None, exc, run)
 
-    def _asc_save_done(self, src: Path, out: Path | None, error: Exception | None):
-        self._job_finished()
-        self.asc_save_btn.configure(state="normal")
+    def _asc_save_done(self, src: Path, out: Path | None, error: Exception | None,
+                       run: int):
+        current = self._job_current("_asc_run", run)
+        self.asc_save_btn.configure(state="normal")  # hidden after a Clear anyway
+        self.add_history(src, out, error is None, str(error) if error else "")
+        if not current:
+            return
         if error:
             self.asc_status.configure(text=f"✕  {error}", text_color=ERROR)
-            self.add_history(src, None, False, str(error))
-            return
-        self.asc_status.configure(text=f"✓  Saved to {out}", text_color=SUCCESS)
-        self.add_history(src, out, True)
+        else:
+            self.asc_status.configure(text=f"✓  Saved to {out}", text_color=SUCCESS)
 
     def reset_ascii(self):
         self.asc_out.configure(state="normal")
@@ -3628,7 +3931,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.asc_color.deselect()
         self._asc_opts = None
         self._reset_image_tool(
-            file_attr="ascii_file", icon_label=self.asc_icon_label,
+            run_attr="_asc_run", file_attr="ascii_file", icon_label=self.asc_icon_label,
             drop_icon=self.asc_drop_icon, primary=self.asc_primary,
             secondary=self.asc_secondary, primary_text="Drag & drop an image here",
             hint_text="or click to browse  ·  JPG · PNG · WEBP · BMP · GIF · TIFF",
@@ -3792,6 +4095,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             wraplength=620, justify="left", anchor="w",
         )
         self.vg_status.grid(row=4, column=0, sticky="w", padx=24, pady=(2, 14))
+        self._hw_blocked("vanguard", self.vg_status)
         return panel
 
     # ---- vanguard: text extraction (OCR) panel ----------------------------- #
@@ -4064,6 +4368,10 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.vg_status.configure(
                 text="Please enter or upload some text first.", text_color=WARNING)
             return
+        from bud3eij.vanguard import model_is_cached as vg_model_cached
+
+        if self._hw_blocked("vanguard", self.vg_status, cached=vg_model_cached()):
+            return
         self._vg_run += 1
         run = self._vg_run
         self._vg_detecting = True
@@ -4075,20 +4383,45 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.vg_progress.set(0)
         self.vg_status.configure(
             text="Analysing… (loading the detector model — the first run after launch "
-                 "is slower).",
+                 "is slower)." if vg_model_cached() else
+                 "First run: downloading the ~1.7 GB detector model once — this can "
+                 "take a few minutes…",
             text_color=MUTED)
         threading.Thread(target=self._vanguard_worker, args=(text, run), daemon=True).start()
 
     def _vanguard_worker(self, text: str, run: int):
+        last_ui = 0.0
+
         def on_progress(frac: float):
             self.after(0, self._set_vg_progress, frac, run)
 
+        def on_download(done: int, total: int):
+            nonlocal last_ui  # throttle: the download reports every block
+            now = time.monotonic()
+            if now - last_ui < 0.1 and done < total:
+                return
+            last_ui = now
+            self.after(0, self._set_vg_download, done, total, run)
+
         try:
-            result = detect_ai_text(text, is_file=False, progress=on_progress)
+            result = detect_ai_text(text, is_file=False, progress=on_progress,
+                                    on_download=on_download)
             self.after(0, self._vanguard_done, result, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self.after(0, self._vanguard_done, None, exc, run)
+
+    def _set_vg_download(self, done: int, total: int, run: int):
+        if not self._vg_detecting:
+            return  # reset with no detect in flight; a re-run waits on this same download
+        mb = 1024 * 1024
+        if total:
+            self.vg_progress.set(max(0.0, min(1.0, done / total)))
+            amount = f"{int(done / total * 100)}%  ·  {done // mb:,} / {total // mb:,} MB"
+        else:
+            amount = f"{done // mb:,} MB"
+        self.vg_status.configure(
+            text=f"Downloading the detector model (one time)…  {amount}", text_color=MUTED)
 
     def _set_vg_progress(self, frac: float, run: int):
         if run != self._vg_run:
@@ -4111,32 +4444,31 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self._render_vanguard_result(result)
 
     def _render_vanguard_result(self, result: dict):
-        import bisect
-
         score, tier = result["score"], result["tier"]
         color = self._vg_tier_text(tier)
         self.vg_score.configure(text=f"{score}%", text_color=color)
         self.vg_chip.configure(text=f"  {tier}  ", fg_color=self._vg_tier_chip(tier))
 
         text = result["text"]
-        # Tcl 8.6 stores astral-plane chars (emoji etc.) as surrogate pairs, so a
-        # tk Text "chars" offset counts them as 2 — convert Python offsets.
-        astral = [i for i, ch in enumerate(text) if ord(ch) > 0xFFFF]
-
-        def tk_off(i: int) -> int:
-            return i + bisect.bisect_left(astral, i)
-
         box = self.vg_out_text  # underlying tk.Text for tag-based highlighting
         self.vg_out.configure(state="normal")
         box.delete("1.0", "end")
-        box.insert("1.0", text)
         box.tag_config("ai", background="#C0392B", foreground="#FFFFFF")
-        flagged = 0
+        # Insert the text segment by segment, tagging flagged spans as they go:
+        # Tk places the tags itself, so emoji / astral chars can't shift them
+        # (Python code-point offsets vs Tk index arithmetic disagree on Tk 8.6).
+        flagged = prev = 0
         for sp in result["spans"]:
-            if sp["p_ai"] >= FLAG_THRESHOLD:
-                flagged += 1
-                box.tag_add("ai", f"1.0 + {tk_off(sp['start'])} chars",
-                            f"1.0 + {tk_off(sp['end'])} chars")
+            if sp["p_ai"] < FLAG_THRESHOLD:
+                continue
+            start, end = max(sp["start"], prev), sp["end"]
+            if end <= start:
+                continue
+            flagged += 1
+            box.insert("end", text[prev:start])
+            box.insert("end", text[start:end], "ai")
+            prev = end
+        box.insert("end", text[prev:])
         self.vg_out.configure(state="disabled")
 
         self.vg_results.grid()
@@ -4167,7 +4499,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                       text_color=WARNING)
             return
         self.vg_ocr_file = self._set_image_file(
-            path, icon_label=self.vgo_icon_label, default_icon=self.vgo_drop_icon,
+            path, run_attr="_vgo_run", progress=self.vgo_progress,
+            icon_label=self.vgo_icon_label, default_icon=self.vgo_drop_icon,
             primary=self.vgo_primary, secondary=self.vgo_secondary,
             button=self.vgo_btn, status=self.vgo_status,
             detail="Image",
@@ -4178,8 +4511,10 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         src = self.vg_ocr_file
         if not src:
             return
+        if self._still_finishing("_vgo_run", self.vgo_status):
+            return
         tier = self.vgo_model.get() or DEFAULT_OCR_TIER
-        self._job_started()
+        run = self._start_run("_vgo_run")
         self.vgo_btn.configure(state="disabled")
         self.vgo_btn.start_busy()
         self.vgo_progress.grid()
@@ -4189,20 +4524,22 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 " (the first run after launch loads the OCR models and is slower)")
         self.vgo_status.configure(
             text=f"Reading the image with {tier}…{note}", text_color=MUTED)
-        threading.Thread(target=self._vg_ocr_worker, args=(src, tier),
+        threading.Thread(target=self._vg_ocr_worker, args=(src, tier, run),
                          daemon=True).start()
 
-    def _vg_ocr_worker(self, src: Path, tier: str):
+    def _vg_ocr_worker(self, src: Path, tier: str, run: int):
         try:
             result = extract_text(src, model=tier)
-            self.after(0, self._vg_ocr_done, src, result, None)
+            self.after(0, self._vg_ocr_done, src, result, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._vg_ocr_done, src, None, exc)
+            self.after(0, self._vg_ocr_done, src, None, exc, run)
 
-    def _vg_ocr_done(self, src: Path, result: dict | None, error: Exception | None):
+    def _vg_ocr_done(self, src: Path, result: dict | None, error: Exception | None,
+                     run: int):
+        if not self._job_current("_vgo_run", run):
+            return
         self._fill_stop(self.vgo_progress)
-        self._job_finished()
         self.vgo_progress.grid_remove()
         self.vgo_progress.set(0)
         self.vgo_btn.configure(state="normal")
@@ -4238,7 +4575,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def reset_vg_ocr(self):
         self._reset_image_tool(
-            file_attr="vg_ocr_file", icon_label=self.vgo_icon_label,
+            run_attr="_vgo_run", file_attr="vg_ocr_file", icon_label=self.vgo_icon_label,
             drop_icon=self.vgo_drop_icon, primary=self.vgo_primary,
             secondary=self.vgo_secondary,
             primary_text="Drag & drop a screenshot or photo here",
@@ -4264,7 +4601,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                       text_color=WARNING)
             return
         self.vg_font_file = self._set_image_file(
-            path, icon_label=self.vgf_icon_label, default_icon=self.vgf_drop_icon,
+            path, run_attr="_vgf_run", progress=self.vgf_progress,
+            icon_label=self.vgf_icon_label, default_icon=self.vgf_drop_icon,
             primary=self.vgf_primary, secondary=self.vgf_secondary,
             button=self.vgf_btn, status=self.vgf_status,
             detail="Image",
@@ -4275,7 +4613,9 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         src = self.vg_font_file
         if not src:
             return
-        self._job_started()
+        if self._still_finishing("_vgf_run", self.vgf_status):
+            return
+        run = self._start_run("_vgf_run")
         self.vgf_btn.configure(state="disabled")
         self.vgf_btn.start_busy()
         self.vgf_progress.grid()
@@ -4284,19 +4624,22 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             text="Matching the lettering… (the first ever run downloads the "
                  "~64 MB font model once).",
             text_color=MUTED)
-        threading.Thread(target=self._vg_font_worker, args=(src,), daemon=True).start()
+        threading.Thread(target=self._vg_font_worker, args=(src, run),
+                         daemon=True).start()
 
-    def _vg_font_worker(self, src: Path):
+    def _vg_font_worker(self, src: Path, run: int):
         try:
             result = identify_font(src, top_k=5)
-            self.after(0, self._vg_font_done, src, result, None)
+            self.after(0, self._vg_font_done, src, result, None, run)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self.after(0, self._vg_font_done, src, None, exc)
+            self.after(0, self._vg_font_done, src, None, exc, run)
 
-    def _vg_font_done(self, src: Path, result: dict | None, error: Exception | None):
+    def _vg_font_done(self, src: Path, result: dict | None, error: Exception | None,
+                      run: int):
+        if not self._job_current("_vgf_run", run):
+            return
         self._fill_stop(self.vgf_progress)
-        self._job_finished()
         self.vgf_progress.grid_remove()
         self.vgf_progress.set(0)
         self.vgf_btn.configure(state="normal")
@@ -4323,7 +4666,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def reset_vg_font(self):
         self._reset_image_tool(
-            file_attr="vg_font_file", icon_label=self.vgf_icon_label,
+            run_attr="_vgf_run", file_attr="vg_font_file", icon_label=self.vgf_icon_label,
             drop_icon=self.vgf_drop_icon, primary=self.vgf_primary,
             secondary=self.vgf_secondary,
             primary_text="Drag & drop an image of some text here",
@@ -4387,6 +4730,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.sn_play_btn.grid(row=0, column=0)
         self.sn_seek = ctk.CTkSlider(transport, from_=0, to=1000,
                                      command=self._sn_on_seek)
+        # CTk 6 sliders step 5% per wheel notch: a stray scroll must not seek.
+        self.sn_seek._canvas.unbind("<MouseWheel>")  # noqa: SLF001
         self.sn_seek.set(0)
         self.sn_seek.grid(row=0, column=1, sticky="ew", padx=(14, 14))
         self.sn_time = ctk.CTkLabel(transport, text="0:00 / 0:00",
@@ -4446,6 +4791,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             wraplength=620, justify="left", anchor="w",
         )
         self.sn_status.grid(row=5, column=0, sticky="w", padx=24, pady=(2, 10))
+        self._hw_blocked("sonara", self.sn_status)
         return frame
 
     PLAY_GLYPH = "▶"
@@ -4477,6 +4823,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.sn_status.configure(text=self._not_a_file_message(path),
                                      text_color=WARNING)
             return
+        if self.sn_btn._busy:  # a split of the previous song is still running
+            self._abandon_run("_sn_run", self.sn_btn, self.sn_progress)
         ext = detect_format(path)
         self.sn_primary.configure(text=path.name)
         if ext not in AUDIO_EXTS:
@@ -4506,11 +4854,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         src = self.sonara_file
         if not src:
             return
-        self._sn_run += 1
-        run = self._sn_run
+        if self._still_finishing("_sn_run", self.sn_status):
+            return
+        if self._hw_blocked("sonara", self.sn_status):
+            return
+        run = self._start_run("_sn_run")
         self._sn_close_player()  # stop + drop any previous mix
         self.sn_player_card.grid_remove()
-        self._job_started()
         self.sn_btn.configure(state="disabled")
         self.sn_btn.start_busy()
         self.sn_progress.grid()
@@ -4529,8 +4879,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.after(0, self._set_sn_progress, frac, run)
 
         try:
-            result = split_stems(src, progress=on_progress)
+            # Clear / a new song bumps _sn_run: the split stops within a segment.
+            result = split_stems(src, progress=on_progress,
+                                 cancel=lambda: run != self._sn_run)
             self.after(0, self._sonara_done, src, result, None, run)
+        except Cancelled:
+            self.after(0, self._job_current, "_sn_run", run)  # silent stop
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self.after(0, self._sonara_done, src, None, exc, run)
@@ -4544,8 +4898,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _sonara_done(self, src: Path, result: dict | None,
                      error: Exception | None, run: int):
-        self._job_finished()
-        if run != self._sn_run:
+        if not self._job_current("_sn_run", run):
             return  # a newer split superseded this one
         self.sn_progress.grid_remove()
         self.sn_progress.set(0)
@@ -4581,12 +4934,11 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.sonara_result = None
 
     def reset_sonara(self):
-        # Bump the generation counter so an in-flight split's _sonara_done no-ops.
-        self._sn_run += 1
         self._sn_close_player()
         self.sn_player_card.grid_remove()
+        # Bumps _sn_run, so an in-flight split cancels and its _sonara_done no-ops.
         self._reset_image_tool(
-            file_attr="sonara_file", icon_label=self.sn_icon_label,
+            run_attr="_sn_run", file_attr="sonara_file", icon_label=self.sn_icon_label,
             drop_icon=self.sn_drop_icon, primary=self.sn_primary,
             secondary=self.sn_secondary, primary_text="Drag & drop a song here",
             hint_text="or click to browse  ·  MP3 · WAV · FLAC · M4A · OGG · MP4",
@@ -4597,7 +4949,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         player = self.sonara_player
         if player is None:
             return
-        player.toggle()
+        try:
+            player.toggle()
+        except Exception as exc:  # noqa: BLE001 - e.g. no output device / unplugged
+            traceback.print_exc()
+            self.sn_status.configure(text=f"✕  Can't play audio: {exc}", text_color=ERROR)
+            return
         if player.is_playing:
             self.sn_play_btn.configure(text=self.PAUSE_GLYPH)
             self._sn_tick()
@@ -4965,13 +5322,14 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self._nxc_tz_common = [z for z in COMMON_TIMEZONES
                                if z in self._nxc_tz_list] or self._nxc_tz_list
         common = self._nxc_tz_common
+        src_zone = self._nxc_default_from()
 
         row = ctk.CTkFrame(f, fg_color="transparent")
         row.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 4))
         ctk.CTkLabel(row, text="DATE & TIME", font=self._font(11, "medium"),
                      text_color=MUTED).grid(row=0, column=0, sticky="w", padx=2)
         self.nxc_dt = ctk.CTkEntry(row, width=190)
-        self.nxc_dt.insert(0, parse_datetime("now").strftime("%Y-%m-%d %H:%M"))
+        self.nxc_dt.insert(0, self._nxc_now_text(src_zone))
         self.nxc_dt.grid(row=1, column=0, padx=(2, 8))
         self._bind_typing(self.nxc_dt, self._nxc_schedule)
         ctk.CTkButton(row, text="Now", width=60, fg_color="transparent",
@@ -4989,7 +5347,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                      text_color=MUTED).grid(row=0, column=2, sticky="w", padx=(16, 2))
         self.nxc_tz_from = ctk.CTkComboBox(zrow, values=common, width=240,
                                            command=lambda _v: self._nxc_schedule())
-        self.nxc_tz_from.set("Asia/Dubai" if "Asia/Dubai" in self._nxc_tz_list else "UTC")
+        self.nxc_tz_from.set(src_zone)
         self.nxc_tz_from.grid(row=1, column=0)
         self._attach_search(self.nxc_tz_from, lambda: self._nxc_tz_list,
                             self._nxc_schedule, lambda: self._nxc_tz_common)
@@ -4997,8 +5355,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                      text_color=RED).grid(row=1, column=1, padx=10)
         self.nxc_tz_to = ctk.CTkComboBox(zrow, values=common, width=240,
                                          command=lambda _v: self._nxc_schedule())
-        self.nxc_tz_to.set("America/New_York"
-                           if "America/New_York" in self._nxc_tz_list else "UTC")
+        to = "UTC" if src_zone == "America/New_York" else "America/New_York"
+        self.nxc_tz_to.set(to if to in self._nxc_tz_list else "UTC")
         self.nxc_tz_to.grid(row=1, column=2)
         self._attach_search(self.nxc_tz_to, lambda: self._nxc_tz_list,
                             self._nxc_schedule, lambda: self._nxc_tz_common)
@@ -5018,9 +5376,28 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             self.nxc_world_rows[z] = lbl
         return f
 
+    def _nxc_default_from(self) -> str:
+        """This PC's zone (best effort) — so 'now' converts correctly by default."""
+        from bud3eij.nexus import system_timezone
+
+        zone = system_timezone()
+        return zone if zone in self._nxc_tz_list else "UTC"
+
+    @staticmethod
+    def _nxc_now_text(zone: str) -> str:
+        """The current wall time IN `zone`: the date/time field is read as From-zone
+        time, so 'now' must be that zone's clock, not this PC's."""
+        from zoneinfo import ZoneInfo
+
+        try:
+            tz = ZoneInfo(zone)
+        except Exception:  # noqa: BLE001 - half-typed / unknown zone
+            tz = ZoneInfo("UTC")
+        return datetime.now(tz).strftime("%Y-%m-%d %H:%M")
+
     def _nxc_set_now(self):
         self.nxc_dt.delete(0, "end")
-        self.nxc_dt.insert(0, parse_datetime("now").strftime("%Y-%m-%d %H:%M"))
+        self.nxc_dt.insert(0, self._nxc_now_text(self.nxc_tz_from.get().strip()))
         self._nxc_compute()
 
     # ---- nexus converter: live recompute --------------------------------- #
@@ -5149,11 +5526,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self._nxc_unit_cat_change(DEFAULT_UNIT_CATEGORY)
         self.nxc_value.delete(0, "end")
         self.nxc_value.insert(0, "1")
+        src_zone = self._nxc_default_from()
         self.nxc_dt.delete(0, "end")
-        self.nxc_dt.insert(0, parse_datetime("now").strftime("%Y-%m-%d %H:%M"))
-        self.nxc_tz_from.set("Asia/Dubai" if "Asia/Dubai" in self._nxc_tz_list else "UTC")
-        self.nxc_tz_to.set("America/New_York"
-                           if "America/New_York" in self._nxc_tz_list else "UTC")
+        self.nxc_dt.insert(0, self._nxc_now_text(src_zone))
+        self.nxc_tz_from.set(src_zone)
+        to = "UTC" if src_zone == "America/New_York" else "America/New_York"
+        self.nxc_tz_to.set(to if to in self._nxc_tz_list else "UTC")
         self.nxc_status.configure(text="", text_color=MUTED)
         self._nxc_compute()
 
@@ -5589,30 +5967,34 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if img is None:
             return
         try:
-            import io
-
             import win32clipboard  # pywin32 (Windows dep)
+        except ImportError:  # no pywin32: fall back to copying the encoded text
+            self.clipboard_clear()
+            self.clipboard_append(getattr(self, "_nxq_payload", ""))
+            self.nxq_status.configure(
+                text="Copied the QR text (image copy unavailable here).",
+                text_color=WARNING)
+            return
+        try:
+            import io
 
             buf = io.BytesIO()
             img.convert("RGB").save(buf, "BMP")
             dib = buf.getvalue()[14:]  # strip the 14-byte BMP file header -> DIB
             buf.close()
             win32clipboard.OpenClipboard()
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
-            win32clipboard.CloseClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
+            finally:  # never leave the clipboard open: other apps couldn't paste
+                win32clipboard.CloseClipboard()
             self.nxq_status.configure(text="✓  QR image copied to the clipboard.",
                                       text_color=SUCCESS)
-        except Exception:  # noqa: BLE001 - fall back to copying the encoded text
-            try:
-                self.clipboard_clear()
-                self.clipboard_append(getattr(self, "_nxq_payload", ""))
-                self.nxq_status.configure(
-                    text="Copied the QR text (image copy unavailable here).",
-                    text_color=WARNING)
-            except Exception:  # noqa: BLE001
-                self.nxq_status.configure(text="Couldn't copy the QR code.",
-                                          text_color=ERROR)
+        except Exception:  # noqa: BLE001 - e.g. another app holds the clipboard
+            traceback.print_exc()
+            self.nxq_status.configure(
+                text="Couldn't copy the QR image (clipboard busy?) — try again.",
+                text_color=ERROR)
 
     def reset_nxq(self):
         """Clear every QR field + reset the options back to their defaults."""
@@ -5645,6 +6027,9 @@ def _run_cli(args) -> int:
     --extract-text, or --identify-font. Returns exit code."""
     import argparse
 
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog=APP_NAME, description="Bu D3eij file converter")
     parser.add_argument(
         "--convert", nargs=2, metavar=("FILE", "FORMAT"),
@@ -5713,11 +6098,21 @@ def _run_cli(args) -> int:
              "default Detailed), print it, and exit.",
     )
     parser.add_argument(
+        "--hardware", action="store_true",
+        help="Print this PC's specs and which AI tools it can run, and exit.",
+    )
+    parser.add_argument(
         "--ascii", nargs="+", metavar="FILE [WIDTH]",
         help="Convert an image to ASCII art (WIDTH columns, default 120), "
              "print it, and exit.",
     )
     ns = parser.parse_args(args)
+    if ns.hardware:
+        for label, value in hardware.report():
+            print(f"{label}: {value}")
+        for tool, need in hardware.NEEDS.items():
+            print(f"{need.label}: {hardware.verdict(tool)[1]}")
+        return 0
     if ns.convert:
         src, target = ns.convert
         try:

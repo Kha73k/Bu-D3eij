@@ -5,6 +5,168 @@ This project follows a simple `MAJOR.MINOR.PATCH` versioning scheme.
 
 ---
 
+## v4.5.0 — 2026-12-16
+
+A hotfix release from a full audit of the app. There are no new sections; it fixes
+the bugs users actually hit and makes installs reproducible.
+
+### Fixed
+- **Images**
+  - Phone photos are no longer sideways. EXIF orientation is applied in the
+    Converter and in every image tool.
+  - Transparent images converted to JPG/BMP are placed on white instead of black.
+    GIF output keeps transparency when it is hard-edged; an image with any
+    semi-transparent pixels (e.g. anti-aliased cut-outs) is flattened onto white.
+  - CMYK and 16-bit images no longer crash or come out almost white.
+  - JPEG is saved at quality 92. WebP from a lossless source (PNG, BMP, GIF, TIFF)
+    is lossless. Colour profiles are kept when they match the output.
+  - The Upscaler keeps transparency for PNG/WebP output and no longer runs a
+    second AI pass that barely changes the result.
+  - ASCII Art colour PNGs are no longer inverted, and transparent cut-outs no
+    longer turn into a wall of `@`.
+  - What's The Font and Image → Prompt can read white text on a transparent
+    background. Text Extraction reads transparent images too.
+- **Documents**
+  - TXT → PDF and the text-only PDF fallbacks render Arabic (right-aligned and
+    joined) and Chinese/Japanese/Korean instead of black boxes. Indentation and
+    tabs are kept, and long lines wrap.
+  - `.txt` files saved as UTF-16, UTF-8 with BOM or your Windows codepage
+    (e.g. Arabic cp1256) are decoded correctly.
+  - PDF → TXT is many times faster.
+  - DOCX → TXT keeps tables, including tables nested inside tables.
+  - PPTX → MD no longer crashes on decks without a notes area, and PPTX → MD/TXT
+    read text inside grouped shapes.
+  - DOCX → PDF through Word no longer hangs on password-protected files, and
+    converted files no longer appear in Word's Recent list.
+  - Audio/video conversions no longer flash a console window.
+- **YouTube & TikTok**
+  - Videos with Arabic or other non-Latin titles keep their real title, with the
+    video id added, so one download can no longer overwrite another.
+  - A playlist or channel link is refused instead of downloading every video.
+  - YouTube downloads use the Deno JavaScript runtime that YouTube now requires,
+    and yt-dlp warnings go to `app.log` instead of being hidden.
+  - TikTok never falls back to the watermarked video. It only downloads over
+    https, checks that it really got a video, image or audio file, and sends only
+    the bare link (no tracking query) to the resolver.
+- **Sonara**
+  - Clear (or dropping a new song) during a split now stops it. Before, Split
+    could stay stuck until you restarted the app.
+  - Play after the song ends replays it instead of staying silent.
+  - Surround files are downmixed properly. A file with no audio track gets a
+    clear message.
+  - If the audio device can't open, you get an error instead of a dead Play
+    button.
+- **AI tools & GPUs**
+  - **RTX 50-series (Blackwell) GPUs work.** The installer picks a PyTorch build
+    that supports them. If a GPU can't run the installed build, the AI tools fall
+    back to the CPU instead of crashing.
+  - Background Remover Omega works on CPU-only PCs. It used to crash on every one.
+  - GPU memory is released after each run. Before, one Omega run could keep 8 GB
+    reserved.
+  - "Unload AI models" no longer freezes the window for several seconds.
+  - The first AI Detector run says it is downloading the 1.7 GB model and shows
+    a progress bar with MB. Reset + Detect during that download no longer
+    corrupts it.
+  - Text Extraction's tiers are now fixed. Fast uses only the bundled models.
+    Max downloads one ~8 MB English recogniser once.
+- **Everything else**
+  - AI Detector highlights line up exactly when the text contains emoji.
+  - Time Zone defaults to your PC's own zone, and "Now" is the real current time
+    in the From zone. Before, it used your PC's clock time but labelled it as the
+    From zone (Dubai by default), so the result was wrong out of the box. The CLI
+    had the same bug.
+  - Wi-Fi QR codes keep leading and trailing spaces in the network name and
+    password. vCards escape commas and semicolons.
+  - "Copy image" on a QR code never silently copies the Wi-Fi password as text.
+  - A save path whose extension had to change gets a fresh name instead of
+    overwriting a file you never confirmed.
+  - Clear or a new file while a tool is running resets that panel at once, so
+    a finished old run can't overwrite it. Most tools can't stop mid-download,
+    so if you start one again before its old run has finished in the background,
+    it asks you to wait.
+  - A button that was just used responds to the next click. Pages re-fit after
+    a height-only window resize. The mouse wheel over a slider no longer scrolls
+    the page too.
+  - Core-only installs show ASCII Art, which the installer already advertised.
+  - Headless commands no longer fail when printing non-Latin filenames to a pipe.
+
+### Added
+- **Hardware check.** The app reads your PC's memory, NVIDIA graphics card and
+  free disk space, and shows them under **Tools → This PC** with what each heavy
+  AI tool can do on it. A tool this PC can't run now refuses to start and says
+  why, instead of freezing the PC or crashing halfway:
+  - Background Remover **Omega**: an NVIDIA GPU with 6 GB or more of video
+    memory, or 24 GB of RAM to run on the processor.
+  - **Image → Prompt**: an NVIDIA GPU with 6 GB or more, or 16 GB of RAM.
+  - Upscaler Max: 8 GB of RAM without a GPU. Stem Splitter: 8 GB for a song of
+    up to 10 minutes, more for longer audio (about 1 GB per 3 minutes). AI Text
+    Detector: 6 GB.
+  - A graphics card with less video memory than a tool wants still runs it, more
+    slowly: the NVIDIA driver puts the overflow in shared system memory.
+  - Image → Prompt (~4.4 GB) and the AI Detector (~1.7 GB) check for free disk
+    space before their one-time download.
+  - Out-of-memory errors say what to do: unload models, close other apps, or
+    turn on NVIDIA's "Sysmem Fallback" setting for a small graphics card.
+  - `--hardware` prints the same report from the command line.
+- **Batch: Cancel** stops after the current file. The run ends with a summary
+  (converted / failed / skipped).
+- **YouTube: "Compatible (H.264)"** switch for MP4s that play everywhere.
+- **Tools: "Update downloaders"** upgrades yt-dlp in place (restart to use it).
+- The TikTok page says that links are resolved through the third-party service
+  tikwm.com.
+- If the app's components are missing (a failed install), it shows a message
+  instead of silently not starting.
+
+### Installer & dependencies
+- **Install order:** Core first, then the latest yt-dlp, then Vanguard, then
+  PyTorch and the tools that need it. A failed multi-GB PyTorch download no longer
+  takes the rest down with it.
+- **PyTorch build:** Automatic (the default) reads your GPU and driver.
+  - RTX 50 gets CUDA 13.0 (driver 580 or newer).
+  - GTX 900 to RTX 40 gets CUDA 12.6 (driver 527.41 or newer).
+  - Anything else, or an older driver, gets the CPU build. If the driver is too
+    old, setup repeats the reason at the end.
+  - Switching between the CPU and GPU builds on reinstall now actually switches.
+- **Reproducible installs:** every package is pinned to the tested versions,
+  except yt-dlp and its helpers (yt-dlp-ejs, deno, certifi, requests, urllib3);
+  yt-dlp is upgraded on every setup run.
+- **Install log:** setup writes `install.log` in the install folder; on failure it
+  names the log, hides "Launch", and returns a non-zero exit code for silent
+  installs.
+- **Disk space:** pip no longer leaves ~2.5 GB of cache behind. Setup's disk-space
+  check now counts the installed libraries (the AI engine figure still leaves out
+  ~2.5 GB of temporary download space).
+- **Uninstall** removes the Python environment and asks (default No) whether to
+  also delete downloaded models, caches and history.
+- **Removed dependencies:** reportlab, pdfplumber and ffmpeg-python. PyMuPDF
+  replaces reportlab and pdfplumber; ffmpeg is now run directly. yt-dlp now
+  installs with its `default` and `deno` extras.
+- pymupdf-layout is pinned to 1.28.2, which is AGPL-3.0 (1.28.0 was Polyform
+  Noncommercial). See `THIRD_PARTY.md`.
+
+### Known limitations
+- Dropping a new file on the Upscaler or Sonara while it runs cancels that run
+  without saying so.
+- 16-bit greyscale PNG/TIFF converted to PNG/TIFF is reduced to 8-bit.
+- Animated GIF → WebP is still lossy (quality 80).
+- TXT → PDF is very slow on a single huge line with no spaces (~24 s for 200 KB).
+- Without a suitable GPU, Omega needs 24 GB of RAM and Image → Prompt 16 GB
+  (measured peaks: about 17 GB and 13 GB). Both run at full precision on the
+  processor; a lower resolution or precision there could bring them to 8 GB PCs.
+- The installer's estimate for the AI engine leaves out about 2.5 GB of temporary
+  download space.
+- A GPU too old for these PyTorch builds (Kepler, e.g. most GTX 600/700 cards) gets the CPU
+  build, which is correct, but setup tells it to update the driver, which won't
+  help.
+- Upgrading from 4.4.0 or earlier with the **Custom** setup type: Marquee and
+  Sonara now sit under the new "PyTorch AI engine" component, so they start
+  unchecked. Tick them again.
+- An existing install keeps the old reportlab/pdfplumber/ffmpeg-python packages
+  until the app is uninstalled and installed fresh (installing over an existing
+  copy keeps them). They are unused and harmless.
+
+---
+
 ## v4.4.0 — 2026-06-20
 
 ### Added

@@ -76,7 +76,9 @@ offline). Sizes are listed in [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md).
 - **Windows 10 (64-bit) or 11**
 - 8 GB RAM (16 GB recommended for the AI tools)
 - An **NVIDIA GPU is optional** — the AI tools run on it when present and fall
-  back to CPU automatically.
+  back to CPU automatically. Without one, a few heavy tools need more RAM
+  (Omega background removal: 24 GB). **Tools → This PC** shows what your PC can
+  run; see [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md).
 
 Full details + per-feature download sizes: [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md).
 
@@ -96,8 +98,9 @@ default; CUDA for NVIDIA GPUs makes the AI tools much faster):
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements/torch-cpu.txt    # or torch-cuda.txt for an NVIDIA GPU
-pip install -r requirements.txt              # everything (dev install)
+pip install -r requirements/torch-cpu.txt -c requirements/constraints.txt
+#   NVIDIA GPU: torch-cuda.txt (CUDA 12.6) · RTX 50 / Blackwell: torch-cu130.txt
+pip install -r requirements.txt -c requirements/torch-cpu.txt   # everything (dev install)
 python app.py
 ```
 

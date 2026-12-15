@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .formats import ConversionError, IMAGE_EXTS, unique_path
+from .formats import ConversionError, IMAGE_EXTS, contrast_bg, flatten, open_image, unique_path
 
 # Luminance ramp, ordered brightest -> darkest (a space is the brightest cell).
 RAMP = " .:-=+*#%@"
@@ -20,10 +20,15 @@ ASPECT = 0.5
 _MAX_WIDTH = 1000
 
 
-def _grid(src, width: int, invert: bool, want_color: bool):
-    """Return (chars 2-D ndarray, colors (rows,w,3) ndarray|None, width, rows)."""
+def _grid(src, width: int, invert: bool, want_color: bool,
+          bg: tuple[int, int, int] | None = None):
+    """Return (chars 2-D ndarray, colors (rows,w,3) ndarray|None, width, rows).
+
+    Transparency is flattened onto `bg` (the canvas colour of the render); None
+    picks a colour that contrasts with the visible pixels, so white-only artwork
+    on transparency doesn't vanish into a white flatten.
+    """
     import numpy as np
-    from PIL import Image
 
     src = Path(src)
     ext = src.suffix.lower().lstrip(".")
@@ -32,11 +37,11 @@ def _grid(src, width: int, invert: bool, want_color: bool):
 
     width = max(8, min(int(width), _MAX_WIDTH))
     try:
-        with Image.open(src) as im:
-            rgb = im.convert("RGB")
-            w, h = rgb.size
-            rows = max(1, int(round(width * (h / w) * ASPECT)))
-            small = rgb.resize((width, rows))
+        img = open_image(src)  # upright
+        rgb = flatten(img, bg or contrast_bg(img))
+        w, h = rgb.size
+        rows = max(1, int(round(width * (h / w) * ASPECT)))
+        small = rgb.resize((width, rows))
         gray = np.asarray(small.convert("L"), dtype=np.float32)  # (rows, width)
     except ConversionError:
         raise
@@ -113,10 +118,12 @@ def save_ascii(src, out_path, *, width: int = 120, invert: bool = False,
     """
     out = Path(out_path)
     suffix = out.suffix.lower()
-    if suffix not in (".txt", ".png"):
+    rewritten = suffix not in (".txt", ".png")
+    if rewritten:
         out = out.with_suffix(".txt")
         suffix = ".txt"
-    if not (overwrite and out_path):
+    # Only the exact path the dialog confirmed may be replaced.
+    if rewritten or not (overwrite and out_path):
         out = unique_path(out)
 
     if suffix == ".txt":
@@ -124,5 +131,9 @@ def save_ascii(src, out_path, *, width: int = 120, invert: bool = False,
         out.write_text(text, encoding="utf-8")
         return out
 
-    chars, colors, _, _ = _grid(src, width, invert, want_color=color)
+    # The colour render draws on black, so dense glyphs must mark *bright*
+    # pixels there (the mono render draws dark ink on white): flip the ramp,
+    # and flatten transparency onto that black so cut-outs keep an empty bg.
+    chars, colors, _, _ = _grid(src, width, invert != bool(color), want_color=color,
+                                bg=(0, 0, 0) if color else None)
     return _render_png(chars, colors, out)

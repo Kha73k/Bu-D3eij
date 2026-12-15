@@ -1,16 +1,16 @@
 ; bud3eij.iss - Inno Setup script for the Bu D3eij feature-selective installer.
 ;
-; STATUS: UNVERIFIED - written by construction, not yet compiled/installed in this
-; environment. Compile with Inno Setup 6 (ISCC.exe) AFTER running installer\build.ps1
-; to stage installer\build\. Test on a clean Windows VM (no Python, no model cache).
+; Compile with Inno Setup 6 (ISCC.exe) AFTER running installer\build.ps1 to stage
+; installer\build\. Test on a clean Windows VM (no Python, no model cache).
 ;
-; Flow: component page (Core forced + optional Marquee/Vanguard/Sonara) -> a PyTorch
-; CPU/CUDA page (shown only if a torch feature is picked, defaulted by GPU detection)
-; -> copy the staged Python + app source -> run bootstrap.py to pip-install the
-; selection -> create the shortcut. ML model weights download on first tool use.
+; Flow: component page (Core forced + optional Vanguard and the PyTorch tools Marquee/
+; Sonara) -> a PyTorch page (Automatic / CPU / NVIDIA GPU; shown only if a torch tool
+; is picked) -> copy the staged Python + app source -> run bootstrap.py, which picks
+; the torch build from nvidia-smi (compute capability + driver) and pip-installs the
+; selection, logging to {app}\install.log. ML model weights download on first tool use.
 
 #define AppName "Bu D3eij"
-#define AppVersion "4.4.0"
+#define AppVersion "4.5.0"
 #define Publisher "Kha73k"
 #define AppURL "https://github.com/Kha73k/Bu-D3eij"
 
@@ -47,10 +47,15 @@ Name: "compact"; Description: "Core only"
 Name: "custom"; Description: "Custom"; Flags: iscustom
 
 [Components]
-Name: "core";     Description: "Core - File Converter, Nexus, YouTube, ASCII Art";        Types: full compact custom; Flags: fixed
-Name: "marquee";  Description: "Marquee - Background Remover, Upscaler, Image to Prompt (PyTorch)"; Types: full
-Name: "vanguard"; Description: "Vanguard - AI Text Detector, Text Extraction, Font ID";   Types: full
-Name: "sonara";   Description: "Sonara - Audio Stem Splitter (PyTorch)";                   Types: full
+; ExtraDiskSpaceRequired = what pip installs (measured), since the staged files are
+; only the Python runtime + app source. PyTorch is the parent of Marquee and Sonara,
+; so it is counted once whenever either is picked. Its size is the NVIDIA GPU build
+; (~4.1 GB installed; CPU build ~0.5 GB); pip also needs a temporary ~2.5 GB download.
+Name: "core";        Description: "Core - File Converter, Nexus, YouTube, ASCII Art"; Types: full compact custom; Flags: fixed; ExtraDiskSpaceRequired: 629145600
+Name: "vanguard";    Description: "Vanguard - AI Text Detector, Text Extraction, Font ID"; Types: full; ExtraDiskSpaceRequired: 262144000
+Name: "ai";          Description: "PyTorch AI engine (shared by Marquee and Sonara)"; Types: full; ExtraDiskSpaceRequired: 4718592000
+Name: "ai\marquee";  Description: "Marquee - Background Remover, Upscaler, Image to Prompt"; Types: full; ExtraDiskSpaceRequired: 419430400
+Name: "ai\sonara";   Description: "Sonara - Audio Stem Splitter"; Types: full; ExtraDiskSpaceRequired: 52428800
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
@@ -66,44 +71,45 @@ Name: "{group}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: ""
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app.py"""; WorkingDir: "{app}"; IconFilename: "{app}\AppLogo.ico"; Tasks: desktopicon
 
 [Run]
-; "Launch Bu D3eij" checkbox on the final wizard page (checked by default).
-Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app.py"""; WorkingDir: "{app}"; Description: "Launch {#AppName}"; Flags: postinstall nowait skipifsilent
+; "Launch Bu D3eij" checkbox on the final wizard page - only when the components installed.
+Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app.py"""; WorkingDir: "{app}"; Description: "Launch {#AppName}"; Flags: postinstall nowait skipifsilent; Check: ComponentsInstalled
+
+[UninstallDelete]
+; Inno only removes the files it copied; pip's packages (~0.5-5 GB in python\Lib\
+; site-packages), bytecode caches and the install log are not in its list.
+Type: filesandordirs; Name: "{app}\python"
+Type: filesandordirs; Name: "{app}\_cache"
+Type: filesandordirs; Name: "{app}\__pycache__"
+Type: filesandordirs; Name: "{app}\bud3eij\__pycache__"
+Type: files; Name: "{app}\install.log"
 
 [Code]
 var
   GpuPage: TInputOptionWizardPage;
-
-function HasNvidia(): Boolean;
-var
-  ResultCode: Integer;
-begin
-  // nvidia-smi.exe ships with the NVIDIA driver (usually on PATH in System32).
-  Result := Exec('nvidia-smi', '-L', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-end;
+  BootstrapOK: Boolean;
 
 procedure InitializeWizard();
 begin
   GpuPage := CreateInputOptionPage(wpSelectComponents,
-    'PyTorch build', 'Choose the compute backend for the AI tools.',
-    'Marquee and Sonara use PyTorch. CPU works on any PC; CUDA is much faster but ' +
-    'needs an NVIDIA GPU and is a larger download.',
+    'PyTorch build', 'Choose how the AI tools run.',
+    'Marquee and Sonara use PyTorch. Automatic installs the NVIDIA GPU build when ' +
+    'this PC has a supported NVIDIA GPU and driver (RTX 50-series get the CUDA 13 ' +
+    'build), otherwise the CPU build, which works on any PC.',
     True, False);
-  GpuPage.Add('CPU  (recommended - works on any PC)');
-  GpuPage.Add('CUDA 12.6  (NVIDIA GPU - much faster)');
-  if HasNvidia() then
-    GpuPage.SelectedValueIndex := 1
-  else
-    GpuPage.SelectedValueIndex := 0;
+  GpuPage.Add('Automatic  (recommended)');
+  GpuPage.Add('CPU only  (works on any PC, smallest download)');
+  GpuPage.Add('NVIDIA GPU  (CUDA - much faster, ~2 GB larger download)');
+  GpuPage.SelectedValueIndex := 0;
 end;
 
 function NeedsTorch(): Boolean;
 begin
-  Result := WizardIsComponentSelected('marquee') or WizardIsComponentSelected('sonara');
+  Result := WizardIsComponentSelected('ai\marquee') or WizardIsComponentSelected('ai\sonara');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  // Only ask about CPU/CUDA when a torch-dependent feature is selected.
+  // Only ask about the PyTorch build when a torch-dependent feature is selected.
   if (PageID = GpuPage.ID) then
     Result := not NeedsTorch()
   else
@@ -115,37 +121,85 @@ var
   s: String;
 begin
   s := '';
-  if WizardIsComponentSelected('marquee')  then s := s + 'marquee,';
-  if WizardIsComponentSelected('vanguard') then s := s + 'vanguard,';
-  if WizardIsComponentSelected('sonara')   then s := s + 'sonara,';
+  if WizardIsComponentSelected('ai\marquee') then s := s + 'marquee,';
+  if WizardIsComponentSelected('vanguard')   then s := s + 'vanguard,';
+  if WizardIsComponentSelected('ai\sonara')  then s := s + 'sonara,';
   if (Length(s) > 0) and (s[Length(s)] = ',') then
     s := Copy(s, 1, Length(s) - 1);
   Result := s;
 end;
 
+function GetTorchChoice(): String;
+begin
+  // bootstrap.py --torch: auto = nvidia-smi decides (cu126 / cu130 / cpu).
+  case GpuPage.SelectedValueIndex of
+    1: Result := 'cpu';
+    2: Result := 'cuda';
+  else
+    Result := 'auto';
+  end;
+end;
+
+function ComponentsInstalled(): Boolean;
+begin
+  Result := BootstrapOK;
+end;
+
+// /SILENT installs suppress the error box: a non-zero exit code tells scripts.
+function GetCustomSetupExitCode(): Integer;
+begin
+  if BootstrapOK then
+    Result := 0
+  else
+    Result := 1;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
-  Torch, Args: String;
+  Args, LogFile: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    if NeedsTorch() and (GpuPage.SelectedValueIndex = 1) then
-      Torch := 'cuda'
-    else
-      Torch := 'cpu';
-    Args := 'bootstrap.py --features "' + GetFeatures() + '" --torch ' + Torch +
-            ' --reqs-dir "' + ExpandConstant('{app}\requirements') + '"';
+    LogFile := ExpandConstant('{app}\install.log');
+    Args := 'bootstrap.py --features "' + GetFeatures() + '" --torch ' + GetTorchChoice() +
+            ' --reqs-dir "' + ExpandConstant('{app}\requirements') + '"' +
+            ' --log "' + LogFile + '"';
     // SW_SHOW: the user watches the branded "Bu D3eij - Setup" console (bootstrap.py)
     // explain itself and show pip's progress (this can take minutes / GBs).
-    if not Exec(ExpandConstant('{app}\python\python.exe'), Args, ExpandConstant('{app}'),
-                SW_SHOW, ewWaitUntilTerminated, ResultCode) then
-      MsgBox('Bu D3eij could not start its component setup. Please run the ' +
-             'installer again.', mbError, MB_OK)
-    else if ResultCode <> 0 then
-      MsgBox('Bu D3eij could not finish setting up its components (code ' +
-             IntToStr(ResultCode) + ').' + #13#10#13#10 +
-             'This is almost always a temporary network problem - please check ' +
-             'your internet connection and run the installer again.', mbError, MB_OK);
+    BootstrapOK := Exec(ExpandConstant('{app}\python\python.exe'), Args, ExpandConstant('{app}'),
+                        SW_SHOW, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+    if not BootstrapOK then
+      SuppressibleMsgBox('Bu D3eij could not finish installing its components (code ' +
+             IntToStr(ResultCode) + '), so it will not start yet.' + #13#10#13#10 +
+             'Common causes: no internet connection, not enough disk space, or ' +
+             'antivirus blocking the download. The details are in:' + #13#10 +
+             LogFile + #13#10#13#10 +
+             'Fix the cause and run the installer again.', mbError, MB_OK, IDOK);
   end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not BootstrapOK then
+    WizardForm.FinishedLabel.Caption :=
+      'Bu D3eij was copied, but its components did not finish installing, so it ' +
+      'will not start yet. See ' + ExpandConstant('{app}\install.log') +
+      ' and run the installer again.';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  // Downloaded AI models (several GB), ffmpeg, currency rates, history and logs live
+  // outside {app}. Keep them unless the user says otherwise; silent uninstalls keep them.
+  if (CurUninstallStep = usPostUninstall) and not UninstallSilent() then
+    if MsgBox('Also delete the downloaded AI models and caches (can be several GB) ' +
+              'and your Recent history?' + #13#10#13#10 +
+              'Choose No to keep them for a later reinstall.',
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    begin
+      DelTree(ExpandConstant('{%USERPROFILE}\.bud3eij'), True, True, True);
+      DelTree(ExpandConstant('{%USERPROFILE}\.u2net'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\Bu D3eij'), True, True, True);
+    end;
 end;

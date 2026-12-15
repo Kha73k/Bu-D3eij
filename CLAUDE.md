@@ -42,12 +42,42 @@ transformers model (no `trust_remote_code`), so the already-collected
 `transformers`/`torch`/`torchvision` cover it. (Florence-2 was the first pick
 and was dropped: its remote-code config crashes on transformers 5.x.) Details
 inline below.
+**v4.4** adds a **TikTok** downloader page (`bud3eij/tiktok.py`).
+**v4.5** (released 2026-12-16; built 2026-12-03 to 06 on `v4.5-hotfix`) is **Phase 0 of
+`docs/OVERHAUL_PLAN.md`**: a fix pass driven by `docs/AUDIT_2026-12.md`. Finding
+IDs like `A6-02` refer to that audit. It adds no new section. The main changes:
+- one shared image opener, `formats.open_image`/`flatten`;
+- PyMuPDF text PDFs, and reportlab/pdfplumber/ffmpeg-python dropped;
+- `bud3eij/device.py` (RTX 50-safe device pick);
+- cancellable Sonara/Upscaler runs and per-panel run tokens;
+- yt-dlp with deno and self-update;
+- a pinned, GPU-aware installer (`requirements/constraints.txt`,
+  `torch-cu130.txt`);
+- a hardware check (`bud3eij/hardware.py`) that refuses heavy AI tools a PC
+  can't run, with measured limits.
+
+v5 (Tauri UI over a Python sidecar, then Rust) is planned in
+`docs/OVERHAUL_PLAN.md`. Fix logic in `bud3eij/` (it becomes the sidecar), and
+keep `app.py` changes small.
 
 ## Environment (important)
 - **Runtime is the Python 3.11 venv at `.venv`** — always use it:
-  `.\.venv\Scripts\python ...`. (System `python` is also 3.11 now, but the
-  dependencies live in the venv.) 3.11 was chosen for guaranteed wheels of the
-  doc stack (pdf2docx→PyMuPDF, docx2pdf→pywin32, reportlab, lxml).
+  `.\.venv\Scripts\python ...`. Since v4.5 the `.venv` is an **overlay on the
+  installed app's own env** (the standalone Python the installer lays down),
+  created with
+  `"%LOCALAPPDATA%\Programs\Bu D3eij\python\python.exe" -m venv --system-site-packages .venv`.
+  So torch (2.12.0+cu126) and most deps come from the installed app's
+  site-packages, and `.venv` holds dev extras plus anything newer than the
+  installed app (currently pymupdf* 1.28.2 and yt-dlp + deno). If the `.venv` is missing,
+  recreate it that way. Don't `pip install` into the installed app env itself.
+  3.11 was chosen for guaranteed wheels of the doc stack (pdf2docx→PyMuPDF,
+  pywin32, lxml).
+- **Dev install from scratch** (same constraint scheme as the installer; `-c` = the tested lock):
+  `pip install -r requirements/torch-<x>.txt -c requirements/constraints.txt`,
+  then `pip install -r requirements.txt -c requirements/torch-<x>.txt`, then
+  `pip install -U "yt-dlp[default,deno]"`. `<x>` is `cpu`, `cuda` (CUDA 12.6,
+  GTX 900…RTX 40, driver ≥ 527.41) or `cu130` (CUDA 13.0, RTX 50/Blackwell,
+  driver ≥ 580). `requirements.txt` already carries `-c requirements/constraints.txt`.
 - **ffmpeg** (for MP4/MP3/WAV) is installed via winget (Gyan.FFmpeg) at:
   `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1.1-full_build\bin`
   It is on the **user PATH for newly-opened terminals only**. An agent shell
@@ -57,8 +87,9 @@ inline below.
   system ffmpeg — `bud3eij/ffmpeg.py` `ensure_ffmpeg()` uses one if on PATH, else
   downloads a pinned static build (gyan 8.1.1 essentials, SHA-256 + size verified,
   ~109 MB) into `~/.bud3eij/ffmpeg/` on first A/V use and prepends it to PATH;
-  `convert_av`/`download_youtube`/`_load_audio` call it (Sonara best-effort, with
-  the torchaudio fallback). Not bundled/re-distributed.
+  `convert_av`/`download_youtube`/Sonara's `_load_audio` call it (and propagate its
+  error — there is no torchaudio fallback any more). `have_ffmpeg()` (system PATH or
+  the cached copy) drives the Tools row. Not bundled/re-distributed.
   **SSL (launch prep, 2026-06-15):** the relocatable standalone Python (installer)
   ships **no CA bundle**, and Python's `ssl` reads only a static Windows-cert-store
   snapshot — so on a clean machine every **urllib/torch.hub** download fails with
@@ -78,22 +109,37 @@ inline below.
   System32).
 - **Microsoft Word is installed**, so DOCX→PDF uses a high-fidelity **direct
   Word-COM** path (`_docx_to_pdf_word`; docx2pdf was dropped in v3.1 — it leaked
-  a hidden WINWORD.EXE on every failed conversion); `reportlab` is the
-  text-only fallback.
+  a hidden WINWORD.EXE on every failed conversion); the text-only fallback is
+  `_write_text_pdf` (PyMuPDF — reportlab was dropped in v4.5).
 - **Microsoft PowerPoint** (if installed) is used for PPTX→PDF via COM
-  (`win32com.client` + `SaveAs(..., 32)`); `reportlab` is the text-only fallback.
-- **PyTorch is CUDA (cu126)** for Sonara/Demucs — installed **separately from
-  requirements.txt** because it needs the PyTorch index:
-  `.\.venv\Scripts\python -m pip install torch torchaudio --index-url
-  https://download.pytorch.org/whl/cu126` (then `pip install -r` covers the
-  rest). The machine's RTX 3070 Ti runs `htdemucs_ft` in seconds; a plain
-  `pip install -r requirements.txt` on a fresh env would resolve the CPU torch
-  wheel instead — still works, ~20× slower. **v4.1 update:** torch is no longer
-  Sonara-only — the Marquee upscaler (spandrel) and the bg remover's Omega tier
-  (BiRefNet_HR via transformers) run on it too. `torchvision` must also be the
-  **cu126 build** (spandrel's pip pull grabs the CPU wheel — reinstall it from
-  the cu126 index with `--force-reinstall --no-deps`). Vanguard/OCR/fontid stay
-  on onnxruntime.
+  (`win32com.client` + `SaveAs(..., 32)`); the text-only fallback is
+  `_pptx_to_pdf_text` (PyMuPDF, one page per slide).
+- **PyTorch** (Sonara/Demucs, the Marquee upscaler via spandrel, the bg remover's
+  Omega tier and Image → Prompt via transformers) comes from the PyTorch index,
+  so it's **pinned per build in `requirements/torch-*.txt`** — `torch==2.12.0`,
+  `torchvision==0.27.0`, `torchaudio==2.11.0` with a **local label**
+  (`+cpu` / `+cu126` / `+cu130`) so a bare `==` can't be "already satisfied" by the
+  wrong build. `torch-cuda.txt` = CUDA 12.6 (no Blackwell kernels);
+  `torch-cu130.txt` = CUDA 13.0, the lowest tag with sm_100/sm_120 kernels for this
+  exact torch on cp311 (it drops Maxwell/Pascal/Volta, so older GPUs stay on
+  cu126). The files use **`--extra-index-url`**, not `--index-url`: pip honours
+  index options inside `-c` files, and an `--index-url` there hides PyPI from the
+  later steps. Install the torch file before any torch group, then pass it as a second `-c` so no
+  group can swap the build (this replaces the old "reinstall the cu126
+  torchvision with `--force-reinstall --no-deps`" dance). The dev machine's
+  RTX 3070 Ti runs `htdemucs_ft` in seconds; CPU works, ~20× slower. At runtime
+  every torch tool picks its device through `bud3eij/device.py` (see
+  Architecture). Vanguard/OCR/fontid stay on onnxruntime.
+- **The dependency lock — `requirements/constraints.txt`** (a pip `-c` file, 107
+  pins from a `pip freeze` of the tested env). Every installer pip step uses it
+  except the yt-dlp upgrade. **Deliberately unpinned:** torch (per build, above);
+  `yt-dlp`/`yt-dlp-ejs`/`deno` (always upgraded — yt-dlp must track YouTube); and
+  `certifi`/`requests`/`urllib3` (yt-dlp[default] keeps raising their floors, so a
+  pin would undo every upgrade). Deliberate pins: pymupdf / pymupdf4llm /
+  pymupdf-layout **1.28.2** (pymupdf-layout 1.28.0 was Polyform Noncommercial;
+  1.28.2 is AGPL), customtkinter 6.0.0, **rapidocr 3.9.1** (the OCR tiers name its
+  models explicitly), and opencv-python == opencv-python-headless (they share one
+  `cv2` folder). Bump a pin deliberately and re-run `tests/`.
 
 ## Commands
 ```powershell
@@ -114,6 +160,9 @@ inline below.
 .\.venv\Scripts\python app.py --image-prompt "C:\path\photo.png" Detailed
 .\.venv\Scripts\python app.py --ascii "C:\path\photo.png" 120
 
+# What this PC can run: RAM / GPU / disk + every heavy AI tool's verdict
+.\.venv\Scripts\python app.py --hardware
+
 # Headless stem splitting -> 4 WAVs next to the source (also works on the exe)
 .\.venv\Scripts\python app.py --split-stems "C:\path\song.mp3"
 
@@ -123,10 +172,28 @@ inline below.
 .\.venv\Scripts\python app.py --convert-currency 100 USD EUR
 .\.venv\Scripts\python app.py --convert-tz "2026-06-13 14:30" Asia/Dubai America/New_York
 
-# Install / update deps
-.\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python app.py --convert-tz now Asia/Tokyo UTC   # "now" = real current instant
 
-# Build the standalone one-folder exe -> dist\Bu D3eij\Bu D3eij.exe
+# Install / update deps (with the lock; torch file first, see Environment)
+.\.venv\Scripts\python -m pip install -r requirements/torch-cuda.txt -c requirements/constraints.txt
+.\.venv\Scripts\python -m pip install -r requirements.txt -c requirements/torch-cuda.txt
+.\.venv\Scripts\python -m pip install -U "yt-dlp[default,deno]"
+
+# Installer bootstrap: preview the pip plan / the GPU decision (no install)
+.\.venv\Scripts\python installer\bootstrap.py --features all --torch auto --dry-run
+.\.venv\Scripts\python installer\bootstrap.py --detect-gpu      # -> cpu | cu126 | cu130
+
+# Tests (plain scripts, venv python)
+.\.venv\Scripts\python tests\test_installer.py
+.\.venv\Scripts\python tests\test_gui_smoke.py
+.\.venv\Scripts\python tests\test_com_paths.py     # needs Word + PowerPoint
+.\.venv\Scripts\python tests\test_headless.py      # loads every model; slow first run
+
+# LEGACY — the old standalone one-folder exe (dist\Bu D3eij\Bu D3eij.exe).
+# Releases ship the installer (installer\README.md, docs\DISTRIBUTION.md); this
+# PyInstaller path and `Bu D3eij.spec` are unused by build.ps1/CI (audit A9-14) and
+# kept only for reference. It would NOT bundle the deno binary, and the in-app
+# "Update downloaders" refuses to run in a frozen build.
 .\.venv\Scripts\pyinstaller --noconfirm --windowed --name "Bu D3eij" `
   --icon "AppLogo.ico" `
   --add-data "AppLogo.ico;." --add-data "DashboardLogo.png;." `
@@ -134,8 +201,7 @@ inline below.
   --add-data "assets/data/rates_seed.json;assets/data" `
   --collect-all customtkinter --collect-all tkinterdnd2 `
   --collect-all pptx --collect-all mammoth --collect-all markdownify --collect-all bs4 `
-  --collect-data pdfminer --collect-data pdfplumber `
-  --collect-data docx --collect-data pdf2docx --collect-data reportlab `
+  --collect-data docx --collect-data pdf2docx `
   --collect-submodules pymupdf4llm --hidden-import tabulate `
   --collect-all yt_dlp `
   --collect-all rembg --collect-all onnxruntime --copy-metadata pymatting --copy-metadata rembg `
@@ -179,9 +245,10 @@ inline below.
 
 > **v3.2 Vanguard tools (OCR + font ID) build note — already applied above:**
 > `--collect-all rapidocr` was added: Text Extraction uses the **`rapidocr`** pip
-> package whose PP-OCRv4 mobile models (det+cls+rec, ~15 MB) and config YAMLs ship
-> **inside the wheel** — collect-all bundles them, so OCR is fully offline in the
-> exe. This does NOT conflict with `--exclude-module rapidocr_onnxruntime` (that's
+> package whose default models (PP-OCRv6 small det/rec + v2 cls as of the pinned
+> rapidocr 3.9.1; PP-OCRv4 mobile when this note was written) and config YAMLs ship
+> **inside the wheel** — collect-all bundles them, so OCR's Fast tier is fully
+> offline in the exe. This does NOT conflict with `--exclude-module rapidocr_onnxruntime` (that's
 > the *legacy* package name, kept excluded for the pymupdf.layout trap). What's The
 > Font's model (`storia/font-classify-onnx`, ~64 MB + config) is **not bundled** —
 > it downloads SHA-256-verified into `~/.bud3eij/models/fontid/` on first use
@@ -232,22 +299,38 @@ inline below.
   v4.0 Sonara page/stub-player toggles + the **v4.2 Nexus** switcher/category
   swaps + live conversion + QR type swap),
   `tests\test_com_paths.py` (direct-Word
-  DOCX→PDF incl. the no-WINWORD-leak check, owned-PowerPoint PPTX→PDF; needs
-  Office installed).
+  DOCX→PDF incl. the no-WINWORD-leak check and (v4.5) a password-protected docx
+  that must fail within 90 s without leaking WINWORD, owned-PowerPoint PPTX→PDF;
+  needs Office installed), and `tests\test_installer.py` (bootstrap plan order and
+  flags, `pick_torch` cases, torch-file labels/index option, constraints/base.txt
+  invariants, end-to-end dry runs, the `.iss` wiring incl. `AppVersion ==
+  APP_VERSION`). **v4.5 baseline:** test_installer 55, test_gui_smoke 134,
+  test_com_paths 7, test_headless 204 — all passing (the hardware gating added
+  18 headless + 6 GUI checks, all on a faked `hardware._SCAN`). v4.5 added checks for
+  EXIF/CMYK/16-bit/alpha images, Arabic/CJK TXT→PDF, nested DOCX tables, PPTX
+  groups, the cancel paths, run tokens, the Vanguard emoji highlight, the Time
+  Zone default, ASCII in a Core-only install, Batch cancel, and a "removed deps
+  stay unused" guard (no runtime import of reportlab/pdfplumber/ffmpeg-python).
 - **Conversions (headless, ad-hoc):** `import app`, generate samples (PIL image,
-  reportlab PDF, python-docx DOCX, `wave` WAV, ffmpeg for MP4) in a temp dir,
-  call `app.convert_file(src, target)`, and assert the output exists/opens.
+  a PyMuPDF-built PDF — not reportlab, which is no longer a dep —, python-docx
+  DOCX, `wave` WAV, ffmpeg for MP4) in a temp dir, call
+  `app.convert_file(src, target)`, and assert the output exists/opens.
   Run with the venv python; prepend the ffmpeg bin to PATH first.
 - **GUI:** construct `app.App()`, call `update()`, switch frames via
   `show_frame(...)`, then `after(300, destroy); mainloop()`.
-- **Frozen exe:** run `dist\Bu D3eij\Bu D3eij.exe --convert <file> <fmt>` (and
-  `--remove-bg <image>`, `--download <url> <fmt>`) and check the output file
-  (proves bundled modules/data work, not just startup). For the Background
-  Remover this is the key check — it exercises the rembg/onnxruntime bundle.
+- **Installer:** `tests\test_installer.py` + a `--dry-run`; the real gate is a
+  clean **Windows Sandbox** run of the compiled setup (`installer\test-sandbox.ps1`)
+  — not yet done for v4.5.0.
+- **Frozen exe (legacy PyInstaller build only):** run
+  `dist\Bu D3eij\Bu D3eij.exe --convert <file> <fmt>` (and `--remove-bg <image>`,
+  `--download <url> <fmt>`) and check the output file (proves bundled
+  modules/data work, not just startup).
 
 ## Architecture / key code
 **Where things live (after the v2.2 package split):** the pure logic is in the
-`bud3eij/` package — `formats.py` (format model, helpers, `ConversionError`),
+`bud3eij/` package — `formats.py` (format model, helpers, `ConversionError`,
+`Cancelled`, and the shared image helpers `open_image`/`flatten`/`has_alpha`/
+`contrast_bg`), `device.py` (v4.5 — torch device pick + CUDA cache release),
 `converters.py` (`convert_file` + every document/image/AV converter),
 `youtube.py` (`download_youtube`), `background.py` (`remove_background` +
 `BG_MODELS`), and (v4.2) `nexus.py` (the Nexus utilities — currency/units/tz
@@ -270,52 +353,175 @@ still apply; only the file a function lives in changed.
   source; never overwrites — adds ` (n)`), and routes to the right converter.
   **`tif` is an input alias of `tiff`** (v3.1) — present in `IMAGE_EXTS`,
   `CONVERSIONS`, `PILLOW_FORMAT`, and `EXT_ICON`.
-  **Overwrite exception (v3.1):** `remove_background`/`upscale_image` take
-  `overwrite=True`, used by the GUI when the path came from `asksaveasfilename`
-  (the dialog already confirmed replacing); auto-named outputs still never clobber.
-- **Converters:** `convert_image` (Pillow), `pdf_to_txt` (pdfplumber),
-  `pdf_to_md` (pymupdf4llm, pdfplumber text fallback), `pdf_to_docx` (pdf2docx),
-  `docx_to_txt` (python-docx), `docx_to_md` (mammoth→HTML + markdownify→MD),
-  `docx_to_pdf` (`_docx_to_pdf_word` → `_docx_to_pdf_reportlab` fallback),
-  `txt_to_pdf` (reportlab), `txt_to_docx` (python-docx), `txt_to_md` (verbatim
-  copy via `_read_text`, utf-8 → cp1252 fallback),
-  `pptx_to_md`/`pptx_to_txt` (python-pptx), `pptx_to_pdf`
-  (`_pptx_to_pdf_powerpoint` COM → `_pptx_to_pdf_reportlab` fallback),
-  `convert_av` (ffmpeg-python). Each **imports its heavy deps lazily** inside
-  the function for fast startup — keep this pattern. v3.1 details:
-  `_docx_to_pdf_word` is **direct Word COM** (see Conventions — never reintroduce
-  docx2pdf); `convert_image` keeps **animation** when source has `n_frames > 1`
-  and the target supports it (gif/webp/tiff/png → `save_all=True`); `convert_av`
-  prints the **full ffmpeg stderr** to stderr but raises only its last ~3 lines
-  (≤400 chars) so the GUI status label can't be flooded.
-- **YouTube download:** `download_youtube(url, fmt, out_dir, progress_hook)`
-  (yt-dlp, lazy import) — `fmt` is `mp3` (FFmpegExtractAudio 192 kbps) or `mp4`
-  (`bestvideo+bestaudio`, `merge_output_format=mp4`). Needs ffmpeg (sets
-  `ffmpeg_location`). Not part of `convert_file` (it has no source file); the
-  GUI **YouTube** page (`_build_youtube` + `on_youtube_download`/`_youtube_worker`/
-  `_yt_hook`) and the `--download URL FORMAT` CLI both call it. Output folder is
-  asked per-download (filedialog, remembers the last folder); results go through
+  **Overwrite exception (v3.1):** `remove_background`/`upscale_image`/
+  `save_ascii`/`save_stem`/`save_qr` take `overwrite=True`, used by the GUI when the
+  path came from `asksaveasfilename` (the dialog already confirmed replacing);
+  auto-named outputs still never clobber. **v4.5 (A3-05/A8-12/A4-11):** when a tool
+  has to *rewrite* the requested suffix (e.g. `.jpg` asked of the bg remover → `.png`),
+  that new path was never confirmed, so it goes through `unique_path` again — the
+  rule is `if rewritten or not (overwrite and out_path)` (`save_stem`:
+  `rewritten or not overwrite`). Only the exact confirmed path is ever replaced.
+- **Shared image helpers (`formats.py`, v4.5 — A6-02/A6-03/A7-02…04):** every tool
+  opens still images through **`open_image(src)`**: EXIF transpose (phone photos
+  store sideways pixels), CMYK → RGB, 16/32-bit int and float greyscale
+  (`I;16*`/`I`/`F`) → 8-bit `L` *scaled* (a bare `convert()` clips them to
+  near-white); transparency is **kept**. Only the current frame comes back, so
+  animated paths must not use it. **`flatten(img, bg=white)`** composites any
+  alpha onto `bg` (a bare `convert("RGB")` exposes whatever colour transparent
+  pixels store — usually black). **`has_alpha`** covers RGBA/LA/PA/P+`transparency`.
+  **`contrast_bg(img)`** returns black when the opaque pixels are mostly light
+  (weighted luminance > 140), else white — used by Font ID, Image → Prompt and
+  ASCII Art's .txt/mono output (`_grid(bg=None)`; the colour render keeps its black
+  canvas) so white-on-transparent artwork doesn't vanish into a white flatten (a
+  v4.4→v4.5 regression caught at integration). Conversions keep the conventional white.
+  **`Cancelled(ConversionError)`** is the cooperative-cancel exception: usually
+  raised from a progress callback; callers treat it as a silent stop, and any code
+  with a fallback (the upscaler's Lanczos path, the TikTok hdplay→play loop) must
+  **re-raise it, never swallow it**.
+- **Converters:** `convert_image` (Pillow via `open_image`), `pdf_to_txt`
+  (`_pdf_text` — PyMuPDF `page.get_text()`, 61–93× faster than the old pdfplumber),
+  `pdf_to_md` (pymupdf4llm, `_pdf_text` fallback), `pdf_to_docx` (pdf2docx),
+  `docx_to_txt` (`_docx_text`), `docx_to_md` (mammoth→HTML + markdownify→MD),
+  `docx_to_pdf` (`_docx_to_pdf_word` → `_write_text_pdf(out, [("", _docx_text(src))])`
+  fallback), `txt_to_pdf` (`_write_text_pdf`, monospace), `txt_to_docx`
+  (python-docx; XML-illegal control chars stripped per line), `txt_to_md`
+  (verbatim copy via `_read_text`), `pptx_to_md`/`pptx_to_txt` (python-pptx),
+  `pptx_to_pdf` (`_pptx_to_pdf_powerpoint` COM → `_pptx_to_pdf_text` fallback,
+  one page per slide), `convert_av` (ffmpeg via `subprocess`). Each **imports its
+  heavy deps lazily** inside the function for fast startup — keep this pattern.
+  **reportlab, pdfplumber and ffmpeg-python are gone** (v4.5) — don't reintroduce
+  them; `vanguard.py` imports `_read_text`/`_pdf_text`/`_docx_text` from here, so
+  keep those names. Details:
+  - `convert_image` keeps **animation** when the source has `n_frames > 1` and the
+    target supports it (gif/webp/tiff/png → `save_all=True`; that path is untouched
+    by v4.5, so it still saves WebP at Pillow's lossy q80 — A6-14). Stills: jpg/
+    jpeg/bmp `flatten` onto white; gif goes through **`_gif_ready`** (hard-edged
+    alpha → quantize to 255 colours + index 255 transparent; any semi-transparent
+    pixel → flatten onto white); a P+transparency image → RGBA for tiff (TIFF drops
+    a palette's transparency index); png/webp keep alpha. JPEG saves at
+    **quality=92**; WebP is **lossless** from png/bmp/gif/tiff/tif sources, else
+    quality=90. The ICC profile is `info.pop`ped (PNG/TIFF savers otherwise fall
+    back to `info["icc_profile"]`) and re-added **only when its colour space
+    (header bytes 16:20) matches the output mode** (`GRAY` for 1/L/LA, else
+    `RGB `) — so a CMYK profile never rides on the RGB result. Known cost: 16-bit
+    greyscale → png/tiff now comes out 8-bit.
+  - **`_write_text_pdf(out, sections, mono=False)`** (A6-04) renders through a
+    **PyMuPDF `Story` + `DocumentWriter`** (HarfBuzz shaping + bidi, MuPDF's
+    built-in Noto/Droid fallback fonts, so Arabic and CJK are real glyphs, not
+    boxes). Each `(title, body)` section starts a page; **one `<p dir="auto">` per
+    line** so an Arabic line right-aligns and an English one doesn't; CSS
+    `white-space: pre-wrap` + `overflow-wrap: break-word`; tabs expanded to 8;
+    XML-illegal control chars stripped (`_XML_ILLEGAL`); blank lines become
+    `&#160;`; fonts are subset on save (a CJK file ~54 KB instead of ~4 MB).
+    **The Tahoma span:** when `%WINDIR%\Fonts\tahoma.ttf` exists, Arabic letter runs
+    (`_ARABIC_RUN`) are wrapped in a span set in Tahoma (loaded via
+    `pymupdf.Archive`), because MuPDF's built-in Noto Naskh *renders* correctly but
+    maps lam / lam-alef to wrong code points, breaking copy/search. Only the letters
+    are wrapped — Tahoma's space would extract as NBSP. Basic Arabic letters
+    round-trip; some ligatures (e.g. the Allah ligature), Arabic-Indic digits and
+    Extended-A letters still may not. Without Tahoma it falls back to the built-ins
+    (renders fine, extracts wrong). Known cost: layout is quadratic on one huge
+    unbroken token (a 200 KB line with no spaces ≈ 24 s).
+  - **`_read_text`** (A6-05) reads bytes: a UTF-16 LE/BE BOM decodes as utf-16;
+    else `utf-8-sig` (strips a UTF-8 BOM), then `locale.getpreferredencoding(False)`
+    (e.g. cp1256 on Arabic Windows), then cp1252 with `errors="replace"`. Newlines
+    are normalised to LF (bytes decoding does no universal newlines — without it md
+    output would get `\r\r\n`).
+  - **`_docx_text`** (A6-12) walks `Document.iter_inner_content()` in document order
+    via the recursive `_block_lines`: paragraphs → text, each table row → one
+    tab-joined line, cells recurse (nested tables kept). **`_iter_shapes`** (A6-13)
+    recurses into pptx `GroupShape` (an `isinstance` check — `shape_type` can raise);
+    `_slide_title` returns the title (soft line breaks `\v` → space) or "Slide N"
+    plus the title's `shape_id`; `_slide_text` returns each shape's text with tables
+    as tab-separated rows; `pptx_to_md` guards `notes_text_frame is None`.
+  - `_docx_to_pdf_word` is **direct Word COM** (see Conventions — never reintroduce
+    docx2pdf).
+  - **`convert_av`** (A6-06) runs `[ffmpeg, -hide_banner, -nostdin, -nostats, -y,
+    -i, <abs src>, (-vn for mp4 sources), -acodec libmp3lame -b:a 192k |
+    -acodec pcm_s16le, <abs out>]` via `subprocess.run(capture_output=True,
+    creationflags=CREATE_NO_WINDOW)` — without the flag, the installer's pythonw
+    launcher pops a console window per conversion. The exe is
+    `shutil.which("ffmpeg", path=ensure_ffmpeg())`; paths are absolute so an output
+    named `-x.mp3` can't parse as a flag; an `OSError` launching becomes
+    `ConversionError`. Error contract unchanged: the **full stderr** goes to
+    stderr, only the last 3 non-empty lines (` · `-joined, ≤400 chars) are raised as
+    `ffmpeg failed: …` so the GUI status label can't be flooded.
+- **YouTube download:** `download_youtube(url, fmt, out_dir, progress_hook,
+  compatible=False)` (yt-dlp, lazy import) — `fmt` is `mp3` (FFmpegExtractAudio
+  192 kbps) or `mp4` (`bestvideo+bestaudio`, `merge_output_format=mp4`). Needs
+  ffmpeg. Not part of `convert_file` (it has no source file); the GUI **YouTube**
+  page (`_build_youtube` + `on_youtube_download`/`_youtube_worker`/`_yt_hook`) and
+  the `--download URL FORMAT` CLI both call it. Output folder is asked
+  per-download (filedialog, remembers the last folder); results go through
   `add_history`. v3.1: the mp4 path adds an **`FFmpegVideoRemuxer`** postprocessor
   (`preferedformat` — yt-dlp's spelling) so a single-file webm-only download still
   lands as `.mp4`; `_yt_hook` is **throttled to ≥100 ms** between UI posts
   (yt-dlp fires per network block — unthrottled it floods the Tk event queue).
+  **v4.5 (A6-01, A6-08, A3-07/A6-09/A9-03, A6-10):**
+  - **outtmpl `%(title).150B [%(id)s].%(ext)s`, no `restrictfilenames`** — that
+    flag turned every non-Latin title into `_`, so a second Arabic-titled download
+    returned/overwrote the first. The id keeps names unique; yt-dlp's Windows
+    sanitiser still swaps out `<>:"|?*`. The result path is **`_saved_path`**:
+    `info["requested_downloads"][-1]["filepath"]`, falling back to
+    `prepare_filename()` (+suffix), else `ConversionError`.
+  - **Playlists/channels are rejected:** `_probe_single(ydl, url)` runs
+    `extract_info(download=False, process=False)`, follows up to 3 `url`/
+    `url_transparent` hops, and raises *"That link is a playlist or channel…"* for
+    `playlist`/`multi_video` (`noplaylist` only covers `watch?v=…&list=…`). The
+    probe is then passed to `ydl.process_ie_result(…, download=True)`, so a
+    normal video is still extracted once. When any hop was `url_transparent`
+    (clips/embeds) it returns the **outer** dict so yt-dlp merges `section_start`/
+    `end` itself — returning the inner one downloaded the whole video.
+  - **`_base_opts(ffmpeg_dir)`** (shared with the TikTok fallback):
+    `ffmpeg_location`, `quiet`, and a `_Log` logger that drops debug chatter and
+    prints **warnings/errors to stderr → `app.log`** (the old `no_warnings` hid
+    why formats went missing). When the pip **`deno`** package is installed it
+    sets `js_runtimes={"deno": {"path": deno.find_deno_bin()}}` — YouTube now
+    needs a JS runtime, and without it formats silently disappear.
+  - **`compatible=True`** (mp4 only; GUI switch "Compatible (H.264)") sets
+    `format_sort=["vcodec:h264", "res", "acodec:aac"]` — the best codec *no better
+    than* H.264, so AV1/VP9 is only used when no H.264 exists (it never fails).
+  - **`update_downloader() -> str`** runs `<python.exe> -m pip install -U
+    "yt-dlp[default,deno]" --no-cache-dir` (`YTDLP_SPEC`; the sibling `python.exe`,
+    since pythonw has no console streams for pip) with `CREATE_NO_WINDOW`,
+    `stdin=DEVNULL` and a 900 s timeout; **never `-c constraints.txt`** (the lock
+    leaves yt-dlp and its deps unpinned on purpose). Returns "updated to X. Restart
+    Bu D3eij to use it." / "already up to date (X)."; raises `ConversionError` with
+    the last 3 pip lines (full log → stderr) and refuses in a frozen build. A
+    restart is needed — yt-dlp loads extractor modules lazily, so new files on disk
+    under an old in-memory core can break. The Tools **Update downloaders** button
+    (`_update_downloaders` → `_update_dl_worker` → `_update_dl_done`) refuses while
+    `_active_jobs > 0`.
+  - `formats.Cancelled` is re-raised unchanged.
 - **TikTok download (v4.4):** `download_tiktok(url, mode, out_dir, progress_hook)`
   in `bud3eij/tiktok.py` (lazy import) — SnapTik-style, **no watermark**. `mode` is
   `"media"` or `"mp3"`; the post type (video vs photo) is **auto-detected**. Primary
   engine is a TikTok **resolver API** (tikwm) returning the direct no-watermark
-  video URL (`hdplay`/`play`, never `wmplay`), the photo `images` array, and the
-  `music` track — fetched straight via stdlib `urllib` (emitting yt-dlp-shaped
-  progress dicts so the GUI hook is unchanged); only the public TikTok URL is sent.
-  **yt-dlp is an automatic fallback** (`_ytdlp_fallback`) for when the resolver is
-  down — but TikTok's yt-dlp web extractor is frequently broken upstream ("can't
-  extract universal data for rehydration"), which is exactly why the resolver is
-  primary. Returns the saved **file** (video/mp3) or, for a photo post, the
-  **folder** its images landed in. Sits outside `convert_file`/`CONVERSIONS`. GUI
-  **TikTok** page (`_build_tiktok` + `on_tiktok_download`/`_tiktok_worker`/`_tt_hook`,
-  a **Media / MP3** segmented toggle) mirrors the YouTube page; results go through
-  `add_history`. **No new pip dep or build collector** (urllib/json are stdlib;
-  yt-dlp + ffmpeg already bundled). Nav icon reuses `music`. CLI:
-  `--tiktok URL [media|mp3]`.
+  video URL (`hdplay`, then `play` — **`wmplay` is never used**, not even as a
+  fallback, since v4.5/A6-16), the photo `images` array, and the `music` track —
+  fetched straight via stdlib `urllib` (emitting yt-dlp-shaped progress dicts so the
+  GUI hook is unchanged). **v4.5 hardening:** `_resolve` sends tikwm only
+  `urlsplit(url)._replace(query="", fragment="")` (short links keep their code in
+  the path; tracking params never leave — A6-17), and the GUI card says links go
+  through tikwm.com. Every media fetch goes through **`_open(url, kind)`**:
+  relative paths resolve against the resolver host, anything not **https** is
+  refused before a request, and a response whose Content-Type isn't `kind/*` or an
+  octet-stream (an HTML/JSON error page) is rejected. `_http_download` deletes the
+  partial file and re-raises `ConversionError`/`Cancelled` unchanged.
+  **yt-dlp is an automatic fallback** (`_ytdlp_fallback`, built on youtube's
+  `_base_opts`/`_saved_path`/`_probe_single` — so a profile/collection link is
+  refused instead of downloading the whole account) for when the resolver is
+  unreachable — but TikTok's yt-dlp web extractor is frequently broken upstream
+  ("can't extract universal data for rehydration"), which is exactly why the
+  resolver is primary. (If the resolver answers but both hdplay and play fail to
+  download, the error is raised; the fallback doesn't run.) Returns the saved
+  **file** (video/mp3) or, for a photo post, the **folder** its images landed in.
+  Sits outside `convert_file`/`CONVERSIONS`. GUI **TikTok** page (`_build_tiktok` +
+  `on_tiktok_download`/`_tiktok_worker`/`_tt_hook`, a **Media / MP3** segmented
+  toggle) mirrors the YouTube page; results go through `add_history`. No pip dep of
+  its own (urllib/json are stdlib; yt-dlp comes with Core; ffmpeg is fetched on
+  demand by `ensure_ffmpeg()`). Nav icon reuses
+  `music`. CLI: `--tiktok URL [media|mp3]`.
 - **Marquee = a multi-tool image-editing page (tool switcher added v2.3, now 4
   tools).** `_build_marquee` is a shared `_section_header` + a
   `CTkSegmentedButton` (`self.mq_tool`: "Background Remover" / "Upscaler" /
@@ -324,7 +530,14 @@ still apply; only the file a function lives in changed.
   `_build_mq_ascii`), swapped by `_show_mq_tool` (grid/grid_remove). Each panel
   keeps its own drop zone, controls, progress bar, and status, with its own
   `mq_*`/`up_*`/`ip_*`/`asc_*` attrs and handlers. Add the next image tool as a
-  fifth value + `_build_mq_<tool>` panel.
+  fifth value + `_build_mq_<tool>` panel — and a `features.MARQUEE_TOOL_SENTINELS`
+  entry. **Per-tool gating (v4.5, A6-18):** the switcher and the panels are built
+  only for `features.marquee_tools()` (installed tools, in switcher order), and the
+  bg-remover QUALITY tiers only for `features.bg_tiers()` (default Mid if present).
+  So a **Core-only install still shows Marquee with just ASCII Art** (the
+  installer advertised it, but the old whole-section gate hid it). The header
+  subtitle is deliberately generic ("Image editing — pick a tool below.") so it
+  never names a tool that isn't installed.
 - **Marquee → Background Remover (v2.0, model selector in v2.1):**
   `remove_background(src, out_path=None, model="isnet-general-use")` (rembg, lazy
   import) opens the image, runs the chosen rembg model, and saves a transparent
@@ -340,7 +553,16 @@ still apply; only the file a function lives in changed.
   on **torch CUDA** fp16 at 2048², loaded via `transformers`
   `AutoModelForImageSegmentation(trust_remote_code=True)` with a **pinned
   revision** (`BIREFNET_HR_REVISION`); weights+code cache in
-  `HF_HOME = ~/.bud3eij/models/hf`. Measured: keeps individual hair strands
+  `HF_HOME = ~/.bud3eij/models/hf`. **v4.5 (A7-01):** the device comes from
+  `pick_device()` *first* and `from_pretrained` gets `dtype=torch.float16` on CUDA,
+  **`torch.float32` on CPU** — the fp16 weights + fp32 input crashed Omega on every
+  CPU-only machine. 2048² fp32 on CPU peaks at **17.3 GB RAM** (measured), so
+  `hardware.require("omega")` refuses it below 24 GB (see "Hardware gating"). The
+  forward runs under `torch.inference_mode()`, then `free_cuda()` (one Omega run
+  used to leave 8.3 GB of an 8.6 GB card reserved — A7-06). Inputs: Omega gets
+  `flatten(open_image(src))`, rembg tiers get `open_image(src).convert("RGBA")`
+  (EXIF-upright). `remove_background` imports rembg on every tier, so the Omega
+  feature sentinel includes rembg too. Measured: keeps individual hair strands
   that Flash deletes outright; ~1.4 s warm on the 3070 Ti (~8 s first load).
   RMBG-2.0 scored higher overall in published benchmarks but is **gated behind
   a HF account** — rejected (no-accounts rule); BiRefNet_HR beats it on hair.
@@ -373,7 +595,9 @@ still apply; only the file a function lives in changed.
   renders + visual crops): Lite beat the old ONNX *Max* by ~1.8 dB at a
   fraction of its time, full V2 by ~2.6 dB; SPAN models (ClearReality) were
   faster but artifact-prone, and HAT-L was slower AND worse — don't revisit
-  without re-measuring. Models cached per tier in `_UPSCALE_SESSIONS` (loaded
+  without re-measuring. **Licence:** *both* tiers are CC BY-NC-SA 4.0
+  (non-commercial). That's fine while the app is free; OVERHAUL_PLAN D3 proposes an
+  A/B against 4xNomos2 (CC-BY). Models cached per tier in `_UPSCALE_SESSIONS` (loaded
   via `spandrel.ModelLoader`, device remembered on the model object); each
   downloads once to `~/.bud3eij/models/` (or a bundled copy via
   `sys._MEIPASS`). GUI panel `_build_mq_upscaler` + `_on_up_model_change`/`on_upscale_drop`/
@@ -394,6 +618,23 @@ still apply; only the file a function lives in changed.
   Pad/Crop via `App.UPSCALE_FITS`). SR is **skipped below `_SR_MIN_GAIN`
   (1.25×)** — a full ×4 pass then a Lanczos *down*scale costs minutes + ~GB RAM
   for a near-identical result. Also gained `overwrite` + `unload_models()`.
+  **v4.5 changes:**
+  - Device via `pick_device()`; `_run_tile` runs under `torch.inference_mode()`;
+    `free_cuda()` after the run.
+  - **Both** the planning loop and the run loop use `while fit_scale / factor >
+    _SR_MIN_GAIN and passes < _MAX_PASSES` (A7-09). The second ×4 pass used to
+    ignore it: 14× the work for a 1.1× gain.
+  - **Alpha is kept for `.png`/`.webp`.** The RGB is upscaled, the alpha is
+    Lanczos-resized to the SR size and fitted with the same fitter (letterbox bars
+    become transparent), and the result is saved as RGBA. JPEG flattens onto white
+    first.
+  - **Cancellable:** a `progress` callback may raise `formats.Cancelled`.
+    `except Cancelled: raise` sits **before** the Lanczos-fallback catch-all, and the
+    final `progress(1.0)` fires just before the write (the last cancel point), so a
+    cancelled job never saves anything. The GUI's progress closure raises it when
+    `run != self._up_run`.
+  - The GUI's size check reads the EXIF Orientation tag (5–8 → swap width/height)
+    without decoding the image, so portrait phone photos report the right size.
 - **Marquee → Image → Prompt (v4.3):** `image_to_prompt(src, mode="Detailed",
   progress=None)` in `bud3eij/imageprompt.py` (lazy import) describes an image as
   a detailed text-to-image prompt (subject/setting/style/lighting/colour/
@@ -425,6 +666,14 @@ still apply; only the file a function lives in changed.
   and BLIP-large (native but too terse) were the documented fallbacks; Qwen2-VL
   beat both (native + instructable + detailed). **Do not downgrade transformers**
   to revive Florence-2 — it would break BiRefNet/the other 5.x paths.
+  **v4.5:** `from_pretrained(..., dtype=…)` (not the deprecated `torch_dtype=`).
+  It uses bf16 on CUDA and **fp32 on CPU (13.0 GB peak RAM, measured)**; the
+  device comes from `hardware.require("imageprompt")`, which refuses the CPU path
+  below 16 GB and checks free disk before the 4.4 GB download (`model_is_cached()`). The image is opened and flattened (`contrast_bg`, so white-on-
+  transparent text stays visible) *before* `_load()`, so a bad image fails before
+  the 4.4 GB download. `generate` runs under `inference_mode` + `free_cuda()`.
+  The planned move to Qwen3-VL-2B (OVERHAUL_PLAN Phase 0 "cheap wins") was
+  **deferred** until an A/B test.
 - **Marquee → ASCII Art (v4.3):** `image_to_ascii(src, width=120, invert=False)`
   (plain text for preview/copy/`.txt`) and `save_ascii(src, out_path, *,
   width=120, invert=False, color=False, overwrite=False)` in `bud3eij/asciiart.py`
@@ -435,6 +684,12 @@ still apply; only the file a function lives in changed.
   renders a **fixed character-cell grid** (cell sized to the widest ramp glyph of
   `ImageFont.load_default(size=…)` so columns align regardless of font
   proportionality), `color=True` tints each glyph from the source on black.
+  **v4.5 (A7-05):** the colour PNG calls `_grid` with `invert != bool(color)`, so on
+  its black canvas the dense glyphs mark *bright* pixels. It used to be
+  luminance-inverted. Invert in colour mode now gives the old look. `_grid(…, bg=)`
+  flattens transparency onto the render's own canvas colour: black for colour,
+  white for the `.txt`/mono PNG. Otherwise a transparent cut-out became a wall of
+  `@`. Images open via `open_image` (EXIF-upright).
   Honours the standard `overwrite`/`unique_path` contract. Sits **outside**
   `convert_file`/`CONVERSIONS`; **produces a file → uses `add_history`**. GUI
   panel `_build_mq_ascii` (attrs `asc_*`, file `self.ascii_file`): drop zone →
@@ -456,7 +711,7 @@ still apply; only the file a function lives in changed.
   (attrs `vgo_*`), What's The Font in `_build_vg_font` (attrs `vgf_*`). Add the
   next text tool as a fourth value + `_build_vg_<tool>` panel.
 - **Vanguard → AI Text Detector (v3.0):** `detect_ai_text(source, is_file=False,
-  progress=None)` in `bud3eij/vanguard.py` (lazy import) estimates how likely text is
+  progress=None, on_download=None)` in `bud3eij/vanguard.py` (lazy import) estimates how likely text is
   AI-generated using **`desklib/ai-text-detector-v1.01`** (a DeBERTa-v3-large fine-tune,
   #1 open model on the **RAID** robustness benchmark) exported to ONNX and run on the
   already-bundled **onnxruntime** — *no PyTorch*. Tokenises with the light **`tokenizers`**
@@ -469,7 +724,9 @@ still apply; only the file a function lives in changed.
   → `CONFIDENCE_TIERS` (Human / Likely Human / Uncertain / Likely AI
   / AI). Returns a GUI-agnostic dict (`score` 0-100, `tier`, per-chunk `spans` with char
   offsets + `p_ai`, `too_short`, `model`); chunks ≥ `FLAG_THRESHOLD=0.60` get highlighted.
-  `extract_document_text` reads `.txt/.docx/.pdf` (same engines as `converters.py`).
+  `extract_document_text` reads `.txt/.docx/.pdf` through **the converters' own
+  readers** (`converters._read_text`/`_docx_text`/`_pdf_text` — so Vanguard sees the
+  same text as a TXT conversion, tables included; v4.5 dropped its pdfplumber path).
   Like the other models it sits **outside** `convert_file`/`CONVERSIONS`. **Model export
   is a one-off dev step** (`_export_vanguard.py`, run in a throwaway `.venv_export` with
   torch — never the runtime venv): the custom head (backbone → attention-masked mean-pool →
@@ -482,7 +739,21 @@ still apply; only the file a function lives in changed.
   `vanguard.py`) and **downloaded on demand** — SHA-256 + exact-size verified — into the
   cache `~/.bud3eij/models/vanguard/`, mirroring fontid/upscale (launch prep, 2026-06-15).
   `_ensure_file` checks, in order, a `sys._MEIPASS` bundle → a dev-local `vanguard_model/`
-  → the cache → download. **Caveat (by design):**
+  → the cache (`_local_file(kind)`) → download. The download is **resumable** (HTTP
+  Range, `.part` kept on failure; v4.3.3).
+  **v4.5 (A4-06/A7-12):**
+  - A module **`threading.Lock` (`_LOCK`)** wraps the lazy `_session`/`_tokenizer`
+    init, including the download. Before, Reset + Detect during the first-run
+    download started a second writer on the same `.part`.
+  - **`on_download(done_bytes, total_bytes)`** is called after every 1 MB block:
+    first for the 1.7 GB model, then for the 8.6 MB tokenizer, each with its own
+    total. A `Cancelled` raised from it propagates without the retry loop and keeps
+    the `.part`.
+  - **`model_is_cached()`** (from `_local_file`) lets the GUI say "First run:
+    downloading the ~1.7 GB detector model once…" instead of a silent "loading…".
+  - fontid's `_config`/`_session` and ocr's `_engine` use the same lock pattern.
+  - Known gap: `unload_models()` during a running detect resets `_INPUT_NAMES`.
+  **Caveat (by design):**
   desklib catches AI text near-100% but over-flags some clean/simple/non-native *human*
   writing as AI — inherent to all detectors; the UI shows an estimate + disclaimer, never an
   accusation. GUI panel `_build_vg_detector` (was `_build_vanguard` before the
@@ -501,33 +772,57 @@ still apply; only the file a function lives in changed.
   (`_vg_load_worker`/`_vg_load_done` — a big PDF used to freeze the whole window);
   detect/reset are guarded by the **`self._vg_run` generation counter** (Reset
   increments it; stale `_vanguard_done`/`_set_vg_progress` callbacks return
-  early instead of resurrecting results); highlight offsets get a surrogate-pair
-  correction (`tk_off` in `_render_vanguard_result`) because Tcl 8.6 counts
-  astral chars (emoji) as 2; the private `_textbox` access is centralised as
-  `self.vg_out_text`; `unload_models()` frees the ~2 GB session (Tools button).
+  early instead of resurrecting results); the private `_textbox` access is
+  centralised as `self.vg_out_text`; `unload_models()` frees the ~2 GB session
+  (Tools button). **Highlighting (v4.5, A4-03):** `_render_vanguard_result` inserts
+  the text **segment by segment**, passing the `ai` tag on each flagged insert
+  (overlapping spans clamped, `start = max(start, prev)`). There's no offset
+  arithmetic. The v3.1 `tk_off`/bisect "surrogate-pair correction" was wrong: it
+  shifted highlights right by one char per emoji before them. **Never map Python
+  string offsets onto Tk text indices; insert tagged segments.** (The v5 sidecar
+  will return segments for the same reason.) **First-run download (v4.5):**
+  `on_vanguard_detect` checks `model_is_cached()`. The worker passes `on_download`,
+  throttled to one UI post per 100 ms, to `_set_vg_download`, which shows the bar
+  plus "N% · X / Y MB". That handler is gated on **`self._vg_detecting`** (a detect
+  is in flight), not on `run == self._vg_run`, because the download is global: a
+  Reset+Detect during it must keep showing the first worker's progress.
   **Detection is an estimate, NOT proof**
   — the UI says so; never phrase results as an accusation.
 - **Vanguard → Text Extraction (v3.2):** `extract_text(src, model="Fast")` in
   `bud3eij/ocr.py` (lazy import) OCRs every text line out of an image with
   **RapidOCR** (`rapidocr` pip package, Apache-2.0) on the already-bundled
   **onnxruntime**. **QUALITY tiers** in `OCR_MODELS` (`DEFAULT_OCR_TIER =
-  "Fast"`), engines cached per tier in `_ENGINES` + `unload_models()`:
-  - **Fast** = PP-OCRv4 mobile det/cls/rec (~15 MB) shipped **inside the wheel**
-    (no downloads, fully offline; the ch models also read Chinese). Weakness:
-    the ch recognizer **drops spaces in English** ("two words in one") and the
-    default detector skips faint/odd lines.
-  - **Max** = the measured-best English recipe: **`Rec.lang_type=EN`** (the
-    English-dedicated recognizer fixes spacing) + looser detection
-    (`Det.box_thresh=0.4`, `Det.unclip_ratio=2.0` — recovers skipped lines;
-    the default unclip crops glyphs so the rec garbles + score-filters them) +
-    `_prepared_input` (Lanczos ~2× pre-upscale of images < 1600 px, passed as a
-    **BGR ndarray**). Just as fast as Fast; only the ~10 MB en rec model
-    downloads once (rapidocr SHA-256-verifies its own downloads) into
-    `~/.bud3eij/models/rapidocr/` via `Global.model_root_dir` (NOT the package
-    dir — keeps the frozen exe folder pristine). **The PP-OCRv4 *server* models
-    were tested and rejected**: ~10× slower and they fragment/skip lines on
-    UI-style screenshots (tuned for large natural photos) — don't "upgrade" to
-    them without re-measuring.
+  "Fast"`), engines cached per tier in `_ENGINES` (built under `_LOCK`) +
+  `unload_models()`. **v4.5 (A7-10):** rapidocr is **pinned to 3.9.1**, and
+  `_tier_params(tier)` names **every model explicitly**. An unpinned rapidocr had
+  silently moved the defaults from PP-OCRv4 to v6 under the app, and the old Max
+  had started re-downloading models.
+  - **Fast** = the **PP-OCRv6 small** det/rec plus the v2 mobile cls, all
+    **bundled inside the wheel**: no downloads, fully offline, multilingual
+    (reads Chinese), and it keeps English word spacing.
+  - **Max** = the measured-best English recipe (an A/B on rendered English
+    screenshots with rapidocr 3.9.1; WER 1.2% vs Fast's 3.9% on the hard set, at
+    Fast's speed). It uses the **same bundled v6 small detector** (passed as
+    `Det.model_path`), loosened (`Det.box_thresh=0.4`, `Det.unclip_ratio=2.0` —
+    recovers faint/small lines; the default unclip crops glyphs). It adds the
+    bundled cls (`Cls.model_path`) and the **English PP-OCRv5 mobile
+    recogniser**, the only download: **~8 MB**, once, SHA-256-checked by rapidocr,
+    into `~/.bud3eij/models/rapidocr/` via `Global.model_root_dir` (not the package
+    dir). `_prepared_input` adds a Lanczos ~2× pre-upscale of images < 1600 px.
+    Max never re-downloads the bundled models. **Measured and rejected:**
+    PP-OCRv6 *medium* det+rec (~140 MB download, ~8× slower, WER 4–5%), v6
+    medium rec alone (3× slower, 2.2%), and earlier the PP-OCRv4 *server* models
+    (fragment UI screenshots). Don't "upgrade" without re-measuring.
+  - **Input:** `_prepared_input` opens via `open_image` (EXIF-upright; palette,
+    16-bit and CMYK normalised). **Transparent images go to rapidocr as an RGBA
+    ndarray.** rapidocr composites them onto whichever of black/white contrasts
+    with the text, whereas a white `flatten` would erase white-on-transparent
+    text. Everything else goes in as BGR. This is the one tool that deliberately
+    doesn't `flatten`.
+  - The GUI tier captions are `OCR_MODELS[tier][1]` (Fast: "Instant · fully
+    offline · also reads Chinese"; Max: "Best for English · proper spacing,
+    catches faint/small lines · tiny one-time download (~8 MB)"). Keep them
+    accurate; `test_gui_smoke` asserts "English" in the Max caption.
   Returns a GUI-agnostic `{"text", "lines": [(text, conf)], "count"}`. Sits
   **outside** `convert_file`/`CONVERSIONS` (produces text, not a file). GUI
   panel `_build_vg_ocr` + `_on_vgo_model_change`/`on_vg_ocr_drop`/
@@ -540,26 +835,42 @@ still apply; only the file a function lives in changed.
   the detector — nothing is saved to disk). Panel icon `assets/ui/scan-text.png`.
   CLI: `--extract-text FILE [TIER]` (Fast/Max, prints the text).
 - **Sonara = the audio-tools page (v4.0); first tool: Audio Stem Splitter.**
-  `split_stems(src, progress=None)` in `bud3eij/sonara.py` (lazy import) splits a
-  song into **vocals / drums / bass / other** with **Demucs `htdemucs_ft`** (a
-  fine-tuned *bag of 4* Hybrid Transformer models — best open quality) on
-  **PyTorch CUDA** (`device="cuda" if available else "cpu"`; seconds per song on
-  the 3070 Ti, ~20 min on CPU). **PyPI demucs (4.0.1, pinned) predates
+  `split_stems(src, progress=None, cancel=None)` in `bud3eij/sonara.py` (lazy
+  import) splits a song into **vocals / drums / bass / other** with **Demucs
+  `htdemucs_ft`** (a fine-tuned *bag of 4* Hybrid Transformer models; it was the
+  best open option when chosen, but is now aging: demucs is archived upstream and
+  its author calls the weights licence unclear, see OVERHAUL_PLAN) on **PyTorch**
+  via `pick_device()` (seconds per song on the 3070 Ti, ~20 min on CPU). **PyPI demucs (4.0.1, pinned) predates
   `demucs.api`**, so the module drives `pretrained.get_model` + per-submodel
   `apply_model` directly (mirroring BagOfModels weight-averaging) and injects a
   lazy **`_CountingPool`** for real segment-level progress (apply_model submits
   every segment up front, executes lazily in `result()` — done/submitted is the
   fraction; pool/job params are **positional-only** because demucs forwards its
   own `pool=` inside the kwargs). Audio is decoded via its own `_load_audio`
-  (ffmpeg `AudioFile` → torchaudio fallback) because demucs' `load_track`
-  **`sys.exit`s** on failure. Returns GUI-agnostic `{"stems": {name: float32
+  because demucs' `load_track` **`sys.exit`s** on failure. **v4.5
+  (A8-05/06/08, A6-06):** `_load_audio` runs the `ensure_ffmpeg()` binary directly
+  through `subprocess.run` (`CREATE_NO_WINDOW`, `stdin=DEVNULL`):
+  `-map 0:a:0 -ac 2 -ar 44100 -f f32le -`. That gives a proper surround downmix
+  and returns a (2, n) float32 ndarray. "No audio stream" becomes "<name> has no
+  audio track."; other failures become "Could not decode <name>: <last 3 stderr
+  lines>"; ensure_ffmpeg's own error propagates. The dead demucs `AudioFile` /
+  torchaudio fallback is gone (`torchaudio.load` now needs TorchCodec). Decoding
+  runs **before** `_get_model()`, so a bad file fails fast, and the model's rate
+  and channels are asserted against `_SR=44100`/`_CHANNELS=2`. **Cancel (A8-03):**
+  `_CountingPool` takes `cancel`, and each `_Job.result()` raises
+  `formats.Cancelled` before running its segment. That stops a split within ~one
+  segment (~8 s of audio). Cancel is also checked after decoding and after the
+  model loads, and `Cancelled` passes through the `except ConversionError: raise`.
+  The whole bag loop and post-processing run under `torch.inference_mode()` (it
+  has to cover the in-place weighting too, or "Inplace update to inference
+  tensor"), then `free_cuda()`. Returns GUI-agnostic `{"stems": {name: float32
   (N,2) ndarray}, "samplerate", "duration", "model", "device"}`. `save_stem`
   writes WAV via the **stdlib `wave`** module (torchaudio 2.11 delegated
   `ta.save` to the separate torchcodec pkg — not worth a dep) and MP3 via
   demucs' lameenc `encode_mp3`; same `overwrite` contract as the other tools.
   Checkpoints download once to `TORCH_HOME = ~/.bud3eij/models/torch`;
   `model_is_cached()` drives the one-time first-run download warning;
-  `unload_models()` frees the model + `torch.cuda.empty_cache()` (Tools button).
+  `unload_models()` frees the model + `free_cuda(collect=True)` (Tools button).
   **Playback — `bud3eij/stemplayer.py`:** `StemPlayer(stems, samplerate)` mixes
   all stems through **one `sounddevice.OutputStream`** (a single clock = no
   drift; gain changes apply next ~23 ms block). Solo semantics are standard DAW:
@@ -569,6 +880,16 @@ still apply; only the file a function lives in changed.
   `finished` flag (callback raises `CallbackStop` at end; the GUI tick poll
   flips the ▶ button back), `close()` releases the device (wired into
   `_on_close`). Note: Bluetooth sinks take ~1 s to wake before position advances.
+  **Restart gotcha (v4.5, A8-01/A4-02):** a stream that ended via `CallbackStop`
+  (still draining, or done) is **not** "stopped", and PortAudio ignores `start()`
+  until `Pa_StopStream` has run. So `play()` sets `_playing=True` *before*
+  `start()` (a sub-block tail can end and clear it immediately), calls
+  `stream.stop()` whenever `not stream.stopped`, and resets `_playing` if
+  stop/start raises. `pause()` clears `_playing` *first*. Before this, Play after
+  the song ended was silent. The GUI's `_sn_toggle_play` catches a device failure
+  and shows "✕  Can't play audio: …" (A4-07). The seek slider's
+  `<MouseWheel>` binding is removed (seek-on-wheel); the volume sliders keep
+  wheel-to-volume.
   GUI page `_build_sonara` (attrs `sn_*`): drop zone (AUDIO_EXTS incl. mp4/webm
   — ffmpeg uses the audio track) → **Split Stems** GradientButton → real
   progress bar + live % → **player card** (hidden until done): ▶/⏸ (`PLAY_GLYPH`/
@@ -581,8 +902,11 @@ still apply; only the file a function lives in changed.
   `on_sonara_drop/browse_sonara/set_sonara_file/on_sonara_split/_sonara_worker/
   _set_sn_progress/_sonara_done/_sn_toggle_play/_sn_tick/_sn_on_seek/
   _sn_toggle_mute/_sn_toggle_solo/_sn_set_volume/on_sn_save_stem/
-  _sn_save_worker/_sn_save_done`; `_sn_run` generation counter; a new split
-  `_sn_close_player()`s the old mix (~340 MB RAM for a 4-min song). Nav icon
+  _sn_save_worker/_sn_save_done`; `_sn_run` generation counter. The worker calls
+  `split_stems(..., cancel=lambda: run != self._sn_run)`, so Clear or a new file
+  really stops a split. `Cancelled` is caught first and treated as a silent stop
+  (no history, no traceback), and `set_sonara_file` abandons a running split. A
+  new split `_sn_close_player()`s the old mix (~340 MB RAM for a 4-min song). Nav icon
   `assets/ui/audio-lines.png`. CLI: `--split-stems FILE` (4 WAVs next to it).
 - **Vanguard → What's The Font (v3.2):** `identify_font(src, top_k=5)` in
   `bud3eij/fontid.py` (lazy import) classifies the lettering in an image against
@@ -595,7 +919,9 @@ still apply; only the file a function lives in changed.
   (classnames + input size) download SHA-256-verified (30 s timeout, **exact**
   byte-size gate — a truncated download once passed a `>` min-size check) into
   `~/.bud3eij/models/fontid/`; `_ensure_file` checks `sys._MEIPASS` first like
-  the upscaler. Returns `{"matches": [{"name","family","style","prob"}],
+  the upscaler. **v4.5:** the input is `flatten(open_image(src), contrast_bg(im))`.
+  It is EXIF-upright, and white lettering on a transparent PNG lands on black
+  instead of vanishing into white. The letterbox pad stays white. Returns `{"matches": [{"name","family","style","prob"}],
   "model"}`, softmax top-k descending; `_display_name` splits classnames
   (`AbhayaLibre-Bold` → "Abhaya Libre", "Bold"; `[wght]` suffix → "Variable").
   **Closest-match only, never an exact ID** — commercial fonts come back as their
@@ -645,6 +971,14 @@ still apply; only the file a function lives in changed.
       — a bare request 403s; `.dev/latest` 404s, the `/v1/` path is required),
       caches them, and recomputes; a failure is a **WARNING, not an error**
       (keeps the cached set). "Rates as of <date> · live/cached/bundled snapshot".
+      **v4.5 (A8-13):** `_valid_rates(data)` gates every table. It needs base
+      `EUR`, a zero-padded `YYYY-MM-DD` date (unpadded dates are rejected,
+      because the tables are compared as strings), a dict of finite, positive,
+      non-bool numbers, USD present, and ≥ 20 codes. EUR is added as 1.0.
+      `refresh_rates` validates the payload (`ConversionError` if bad) and writes
+      `rates.json.tmp` → `os.replace` (atomic). `load_rates` checks **both** the
+      cache and the seed and returns the **newer valid one** by date (a tie keeps
+      the cache), so a stale or corrupt cache can't shadow a newer bundled seed.
     - **Units:** `convert_units(value, src_unit, dst_unit)` via **`pint`** (one
       shared lazy `UnitRegistry`). `UNIT_CATEGORIES` (11 categories → `[(label,
       pint_unit)]`) drives a category `CTkOptionMenu` + From/To menus; pint
@@ -660,12 +994,31 @@ still apply; only the file a function lives in changed.
       as you type** (prefix matches first), falling back to the curated list when
       cleared. `_attach_search(combo, get_values, on_change, get_default=None)` is
       the shared typeahead helper (binds the combobox's `_entry` KeyRelease).
+      **v4.5 (A5-01/A8-04), "now" is an instant, not a wall-clock:**
+      `parse_datetime("now"/""/whitespace)` returns
+      `datetime.now().astimezone()` (**aware**, local), so `convert_timezone`
+      moves it with `astimezone`. Before, a naive "now" was the PC's clock time
+      relabelled as the From zone (default Dubai), so it was wrong out of the box,
+      in the GUI and the CLI. The GUI fills the time entry with
+      `_nxc_now_text(zone)` (`datetime.now(ZoneInfo(zone))`, UTC fallback for a
+      half-typed zone). The **From default** is `_nxc_default_from()` →
+      **`nexus.system_timezone()`**, which tries the Windows zone key first
+      (`_windows_zone()` reads `HKLM\…\TimeZoneInformation\TimeZoneKeyName` via
+      stdlib `winreg`, then `_WINDOWS_ZONES` maps it to a `COMMON_TIMEZONES`
+      entry for the same-offset groups: Paris/Berlin, Istanbul/Moscow/Riyadh,
+      Shanghai/Singapore/Perth, Tokyo/Seoul). It then falls back to the first
+      `COMMON_TIMEZONES` entry whose UTC offset matches now, on Jan 1 and on Jul 1,
+      else `UTC`. A wrong map entry can't produce a wrong time, only a different
+      label. The To default is picked to differ from From.
   - **Nexus → QR Code (`_build_nx_qr`, attrs `nxq_*`):** a content-type
     `CTkSegmentedButton` (`self.nxq_type`, `QR_TYPES`: Text/URL · Wi-Fi · Email ·
     Phone · SMS · vCard · Geo) swaps the field group (`self.nxq_groups`, built by
     `_build_nxq_group` from `QR_FIELD_SPECS`; widgets stored in
     `self.nxq_fields[kind]`). `build_qr_payload(kind, fields)` makes the encoded
-    string (e.g. `WIFI:T:WPA;S:..;P:..;;` with `;,:"\\` escaped; vCard 3.0;
+    string (e.g. `WIFI:T:WPA;S:..;P:..;;` with `;,:"\\` escaped — the SSID and
+    password are used **verbatim**, never `.strip()`ped (A8-09); vCard 3.0 with
+    `_esc_vcard` escaping `\ ; ,` and newlines in N/FN/ORG/TITLE (A8-10 — TEL/EMAIL/
+    URL aren't text values; FN falls back to org → email → phone);
     `mailto:`/`tel:`/`SMSTO:`/`geo:`) — **returns "" when essentials are blank**
     so the empty state shows a placeholder, not a meaningless QR. Options:
     EC L/M/Q/H, module size + quiet-zone margin sliders, FG/BG via
@@ -674,14 +1027,76 @@ still apply; only the file a function lives in changed.
     `_nxq_compute` → `make_qr` → `CTkImage`). **Save** = a `GradientButton` (icon
     `qr-code`, busy "Generating") → `_ask_save("nexus_qr")` → worker `save_qr`
     (PNG or **SVG**, `overwrite=True`) → `add_history(f"QR Code · {kind}", out,
-    True)`. **Copy image** → clipboard `CF_DIB` via pywin32 (falls back to
-    copying the payload text). Encoder = `qrcode[pil]`.
+    True)`. **Copy image** → clipboard `CF_DIB` via pywin32,
+    `EmptyClipboard`/`SetClipboardData` inside `try/finally: CloseClipboard`
+    (A5-04). The payload-text fallback is used **only when pywin32 is missing**.
+    Any other failure shows "Couldn't copy the QR image (clipboard busy?)", and it
+    never silently puts the payload (possibly a Wi-Fi password) on the clipboard.
+    Encoder = `qrcode[pil]`.
     **Gotcha (cost real time):** `CTkLabel.configure(image=None)` after an image
     has been shown is a CustomTkinter bug ("image doesn't exist" on the *next*
     set) and `image=""` warns — the empty/error state swaps in a reusable 1×1
     transparent `CTkImage` (`self._nxq_blank`) instead. **Never pass `image=None`
     to a CTkLabel that has shown an image.**
-  Marquee, Vanguard, Tools) raising stacked frames — all functional. The sidebar foot has a **sun/moon
+- **Hardware gating (v4.5, `bud3eij/hardware.py`):** the heavy AI tools check
+  this PC before they load a model, so a PC that can't run one gets a reason
+  instead of a frozen machine or a crash halfway.
+  - **`scan()`** reads the PC once, without importing torch: installed RAM
+    (`GlobalMemoryStatusEx`), the CPU name (registry), NVIDIA GPUs (`nvidia-smi
+    --query-gpu=name,memory.total,compute_cap,driver_version`, `CREATE_NO_WINDOW`)
+    and the torch build label (`importlib.metadata`). The App warms it on a thread
+    at startup. Anything it can't read counts as "enough": a scan failure never
+    blocks a tool.
+  - **`NEEDS`** holds per-tool limits in GB: `cpu_ram`, `gpu_vram` (full GPU
+    speed), `gpu_ram`, and `download` (free disk for the first download). Each
+    limit is the measured peak plus ~3 GB for Windows and the app, rounded to a
+    common RAM size. The measurements sit in a comment above `NEEDS` (Omega on
+    the CPU peaks at 17.3 GB, Image → Prompt at 13.0 GB). Gated: Omega (24 GB of
+    RAM on the CPU / 8 GB on the GPU), Image → Prompt (16 / 8, plus 4.5 GB of
+    disk), Upscaler Fast (4 / 4) and Max (8 / 6), Stem Splitter (8 / 8 for a
+    10-minute song), AI Text Detector (6, plus 1.8 GB of disk). The light tools
+    peak near 1 GB and aren't gated.
+  - **`assess(tool, device=None, cached=True, extra_gb=0)`** returns `(device,
+    reason | None)`. It predicts the GPU when `gpu_usable(gpu, build)` holds, which
+    mirrors bootstrap: cu126 needs cc 5.0–9.x and driver ≥ 527.41, cu130 needs
+    cc ≥ 7.5 and driver ≥ 580. It also predicts the CPU once the real probe
+    (`device._DEVICE`) has said so. It then compares installed RAM (+0.5 GB slack)
+    against the need, and checks free disk on `~/.bud3eij` when `cached=False`.
+  - **A small GPU is not a reason to use the CPU.** A card with less VRAM than
+    `gpu_vram` still runs the tool. Since driver 536.40, NVIDIA's Windows driver
+    moves the overflow into shared system memory ("CUDA - Sysmem Fallback
+    Policy"). A 9.1 GB peak ran fine on the 8 GB dev card. The CPU path would need
+    far more RAM (Omega: 17 GB). `verdict(tool)` says "Runs on the GPU, slower" in
+    that case. `explain(exc)` turns a CUDA/CPU out-of-memory error into one line:
+    unload models, close apps, or turn the NVIDIA fallback setting back on.
+  - **`require(tool, cached=, extra_gb=)`** is the runtime gate. Each tool calls it
+    where its model loads (Omega in `_birefnet_hr`, `imageprompt._load` with
+    `cached=model_is_cached()`, `vanguard._session`, `split_stems` after decoding,
+    `upscale_image` before its try block). It calls `pick_device()` and raises
+    `ConversionError(reason)`, so the CLI is gated too. Every tool's catch-all
+    re-raises `ConversionError` unchanged, so the message isn't prefixed. The
+    upscaler calls it **before** its Lanczos fallback: a refusal must never turn
+    into a silent Lanczos result.
+  - Stem Splitter RAM grows ~0.33 GB per minute of audio. `split_stems` passes
+    `extra_gb = 0.35 × (minutes − 10)`, and the reason then says "Try a shorter
+    file".
+  - **GUI:**
+    - `_hw_blocked(tool, status, cached=)` runs in every heavy start handler, after
+      `_still_finishing` and before any save dialog. The Omega check only applies
+      when that tier is selected.
+    - The single-model panels (Image → Prompt, Sonara, AI Detector) also call it
+      when they're built, so the reason shows up front.
+    - `_tier_caption` replaces a blocked tier's caption with "⚠ reason" (Omega,
+      upscaler tiers).
+    - Tools has a **This PC** card: the `hardware.report()` rows, plus a
+      `verdict()` row for each tool in `app.heavy_ai_tools()` (the installed gated
+      tools).
+    - The CLI has `--hardware`.
+- **GUI:** sidebar nav (Home, Converter, Recent, Batch Convert, YouTube, TikTok,
+  Marquee, Vanguard, Sonara, Nexus, Tools) showing stacked frames — all functional.
+  Vanguard/Sonara hide when their group isn't installed and Marquee shows per tool
+  (`bud3eij/features.py`; the Home quick actions go through the same
+  `section_available`). The sidebar foot has a **sun/moon
   appearance toggle** (`_toggle_appearance`, `SUN_GLYPH`/`MOON_GLYPH` in
   "Segoe UI Symbol"), replacing the old Light/Dark/System dropdown. Each
   `_build_*` view starts with `_section_header(title, subtitle)`; controls sit in
@@ -695,17 +1110,72 @@ still apply; only the file a function lives in changed.
   `_register_drop` (DnD + click + drag-hover border) and `_make_labels_wrap`.
   **Use it for any new tool panel.** Other v3.1 shared plumbing — use these
   rather than re-rolling per panel:
-  - **`_job_started()`/`_job_finished()`** around every worker, and
-    **`_job_done(status_label=…, progress_bar=…, button=…, src=…, out=…,
-    error=…)`** as the standard finish (hides progress, re-enables, sets ✓/✕
-    status, records history). `_on_close` (wired to `WM_DELETE_WINDOW`) warns
-    before quitting while `_active_jobs > 0`.
-  - **Generation counters** `self._convert_run`/`self._vg_run`: Clear/Reset
-    increments them; stale worker completions check and return early.
+  - **`_job_started()`/`_job_finished()`** count active jobs; `_on_close` (wired
+    to `WM_DELETE_WINDOW`) warns before quitting while `_active_jobs > 0`. The
+    standard finish is **`_job_done(run_attr=…, run=…, status_label=…,
+    progress_bar=…, button=…, src=…, out=…, error=…)`**: it hides progress,
+    re-enables, sets the ✓/✕ status and records history. `run_attr`/`run` are
+    **required** since v4.5. A *stale* completion still records history, because
+    the file really was written, but leaves the panel UI alone.
+  - **Per-panel run tokens (v4.5, A4-01/A8-02, A2-01, A3-02, A4-05, A4-14) — use
+    these for every new worker.** Each panel has a generation counter attr,
+    created on first use: `_convert_run`, `_mq_run` (bg remover), `_up_run`,
+    `_ip_run`, `_asc_run` (preview + Save), `_vgo_run`, `_vgf_run`, `_yt_run`,
+    `_tt_run`, `_sn_run`, `_batch_run`. The Vanguard detector keeps its own
+    `_vg_run` + `_vg_detecting` scheme.
+    - **`_start_run(run_attr)`** starts a worker: it takes a job slot, adds the
+      attr to **`self._inflight`** and returns the new token. Pass the token
+      through to every done/progress callback (the YouTube/TikTok hooks carry it
+      too).
+    - **`_job_current(run_attr, run)`** runs in every done handler. It releases
+      the slot and the in-flight mark **first**, *then* says whether the run is
+      still current (A4-14: release-then-check, or a stale run leaks its slot).
+    - **`_abandon_run(run_attr, button, progress)`** is for Clear or a new file
+      mid-run. It bumps the counter, `stop_busy()`s the button, `_fill_stop`s and
+      hides the bar. `_reset_image_tool(…, run_attr=…)` and
+      `_set_image_file(…, run_attr=…, progress=…)` call it, and both now
+      *require* those args.
+    - **One worker per panel:** most runs can't be stopped mid model download or
+      load, and two first-run loaders of the same tool race on the same `.part`
+      file and on VRAM. So each start handler calls
+      **`_still_finishing(run_attr, status)`** first, before any save/folder
+      dialog. While a detached run is still in `_inflight`, it shows
+      `FINISHING_NOTE` ("The previous run is still finishing in the background —
+      try again once it's done.") and refuses. When that run ends, `_job_current`
+      swaps the note for "The previous run has finished — ready to go again." ASCII
+      Art (instant, no model), the Converter, Batch (it has Cancel) and the AI
+      Detector (its own `_vg_detecting` scheme) don't use it.
+    - **Real cancel exists only for the Upscaler and Sonara**, which raise
+      `formats.Cancelled` through their progress/cancel callbacks. Their workers
+      catch `Cancelled` first and post `_job_current` silently (no history). For
+      the other panels, an abandoned worker finishes and its result is dropped.
+      **Known gap:** dropping a new file on a *busy* Upscaler/Sonara panel cancels
+      that run without telling the user (the status just says "Ready to …").
+  - **Batch (A2-02):** `_batch_run` + **`self._batch_cancel`** (a
+    `threading.Event`, `None` when idle). While running, "Convert All" becomes
+    " Cancel" (sets the event; the worker stops before its next file), the
+    target menu is disabled, and drops/browse are refused via `_batch_busy()`.
+    `_batch_step` (stale-checked) updates the counter and log, and `_batch_done`
+    shows "Done: N converted, M failed" or "Cancelled: N converted, M failed, K
+    skipped". History is always recorded.
+  - YouTube/TikTok `on_*_download` return early while the button is `_busy`. The
+    URL field's Enter key calls the same handler, so it can't start a second
+    download.
   - **`_ask_open`/`_ask_open_multiple`/`_ask_save`/`_ask_dir(key, …)`** wrap the
     filedialogs and remember the last folder per key (`self._last_dirs`).
   - **`_set_image_file(...)`** is the shared image-validation/preview for the
     Marquee panels; `_not_a_file_message(path)` words folder-vs-file drops.
+  - **Guarded GUI imports (v4.5, A9-02):** `import customtkinter`/`tkinterdnd2`
+    at the top of `app.py` sit in `try/except ImportError`. On failure, a stdlib
+    `tkinter.messagebox` says "Some components are missing — run the Bu D3eij
+    installer again… install.log" and exits 1. Under pythonw a broken install
+    otherwise exits silently from its shortcut. That's enough: the bud3eij
+    imports only load the guarded truststore, and Pillow arrives via
+    customtkinter.
+  - **CLI output (v4.5):** `_run_cli` reconfigures stdout/stderr with
+    `errors="backslashreplace"`. A piped/redirected cp1252 stdout would otherwise
+    raise `UnicodeEncodeError` printing an Arabic/emoji filename, which is
+    common now that YouTube names keep their real titles.
   - **`_setup_frozen_logging()`** (called in `main()`) tees stdout/stderr to
     `%LOCALAPPDATA%\Bu D3eij\app.log` **whenever they're `None`** — any no-console
     launch: the installer's `pythonw.exe` shortcut OR a PyInstaller `--windowed` exe.
@@ -714,7 +1184,15 @@ still apply; only the file a function lives in changed.
     it.) Without it, prints/tracebacks vanish and any stdout/stderr-writing lib crashes.
   - The Recent table only refreshes when it's the visible frame
     (`self._current_frame`, set by `show_frame`); Tools stats refresh on show
-    (`_refresh_tools`); a bare file argument to the exe preloads the Converter.
+    (`_refresh_tools`; since v4.5 the ffmpeg row uses `ffmpeg.have_ffmpeg()` and
+    shows "Downloads automatically on first use (~109 MB)" when absent); a bare
+    file argument to the exe preloads the Converter.
+  - **Tools page buttons:** "Unload AI models" (refuses while a job runs) and
+    (v4.5) **"Update downloaders"** (see the YouTube bullet). Unloading never
+    imports torch on the UI thread: the torch modules' `unload_models()` call
+    `free_cuda(collect=True)`, which no-ops unless `torch` is already in
+    `sys.modules` (A2-04). The old code imported torch just to empty its cache,
+    freezing the UI 3–10 s and *adding* ~0.5 GB.
 - **Animated action buttons (`GradientButton`, redesigned v3.1.5):** all eight
   primary CTAs — Converter "Convert Now", YouTube "Download", Marquee "Remove
   Background" + "Upscale Image", Vanguard "Detect AI Text" + "Extract Text"
@@ -744,7 +1222,11 @@ still apply; only the file a function lives in changed.
   glows (`_glow_dot`) — never per-tick Gaussian blurs; out-of-canvas particles
   are skipped (negative `alpha_composite` coords raise). Render is
   device-pixel correct via `_get_widget_scaling()` (source rendered at realized
-  px, `CTkImage size = px / scaling`).
+  px, `CTkImage size = px / scaling`). **v4.5 (A1-02):** `_on_press` sets
+  `_hover = True` along with `_press` (a press proves the pointer is on the
+  button). Otherwise the first click after a job, with the pointer never having
+  left the button, was ignored. The Batch button is a CTkButton that turns into
+  "Cancel" while running.
 - **Avoiding text overflow:** a fixed-size container (`grid_propagate(False)`)
   does NOT clip its children, so an unbounded label (e.g. a long filename) spills
   past the border. Use `_make_labels_wrap(container, labels)` (binds
@@ -832,7 +1314,10 @@ still apply; only the file a function lives in changed.
   measure the page at its real width even with an apply still pending. This is a
   deliberate **smooth-drag-vs-live-content trade** (user chose smooth; the ~50 ms
   CTk reflow makes "both" impossible on busy tabs). Height/scrollbar `_sync`
-  stays coalesced via `after_idle`.
+  stays coalesced via `after_idle`. **v4.5 (A1-01):** `_flush_width_timer` calls
+  `_schedule_sync()` in its `else` branch too. A **height-only** resize used to
+  leave the page clipped with no scrollbar, because no width change meant no
+  re-sync.
 - **Visible-page-only theme toggle (perf, 2026-06-14):** `ctk.set_appearance_mode`
   redraws *every* registered CTk widget — **including the ones on hidden pages** —
   so lazy building (above) only keeps the toggle cheap until you've actually opened
@@ -861,7 +1346,9 @@ still apply; only the file a function lives in changed.
   change); only when the window is shrunk **below a page's natural height** does a
   scrollbar appear and the mouse wheel scroll. `_on_wheel` (a single `bind_all`)
   no-ops unless the page overflows, so inner scrollables (the Recent list,
-  textboxes) keep their own wheel. The raw `tk.Canvas` bg isn't theme-aware —
+  textboxes) keep their own wheel. **v4.5 (A4-08):** it also walks the event
+  widget's master chain and returns for any `CTkSlider`. CustomTkinter 6.0 made
+  the wheel move sliders, and the page used to scroll at the same time. The raw `tk.Canvas` bg isn't theme-aware —
   `_toggle_appearance` calls `_scroll_area.refresh_bg()`; `show_frame` calls
   `to_top()` (a new page may be a different height). When adding a page, nothing
   special is needed — it rides this automatically.
@@ -880,11 +1367,16 @@ still apply; only the file a function lives in changed.
 - **Clear/Reset buttons (v4.2.1):** every file/result tool page has one beside its
   primary CTA (the Converter + AI Detector already did). The outlined button comes
   from **`_clear_button(parent, command)`**; image/audio drop-zone panels reset via
-  the shared **`_reset_image_tool(...)`** (clears the file attr, restores the drop
-  zone's icon/title/hint, disables the CTA, hides progress + results, resets the
-  status). Per-page handlers: `reset_marquee`/`reset_upscale`/`reset_vg_ocr`/
-  `reset_vg_font`/`reset_sonara` (also `_sn_close_player()`s + bumps `_sn_run`),
-  `reset_youtube`/`reset_batch`, and the Nexus `reset_nxc` (all three converter
+  the shared **`_reset_image_tool(..., run_attr=…)`**. Since v4.5 it first
+  `_abandon_run`s the panel's in-flight run, which stops the busy button and the
+  fill timer. Before, Clear left Split stuck busy until restart (A4-01). It then
+  clears the file attr, restores the drop zone's icon/title/hint, disables the
+  CTA, hides progress and results, and resets the status. Per-page handlers:
+  `reset_marquee`/`reset_upscale`/`reset_vg_ocr`/`reset_vg_font`/
+  `reset_imageprompt`/`reset_ascii`/`reset_sonara` (also `_sn_close_player()`s;
+  the split is cancelled through its run token), `reset_youtube`/`reset_tiktok`
+  (abandon the run and re-enable the button), `reset_batch` (bumps `_batch_run`
+  and sets the cancel event), and the Nexus `reset_nxc` (all three converter
   categories → defaults + recompute) / `reset_nxq` (clears every field group +
   options). Add one for any new tool page.
 - **Recent/history:** persisted to `%LOCALAPPDATA%\Bu D3eij\history.json`
@@ -946,6 +1438,60 @@ still apply; only the file a function lives in changed.
   stays brand red, white 4.87:1). When adding coloured text or a coloured chip, check
   fg/bg both ways with the WCAG formula (a throwaway `_contrast_audit.py` was used) —
   white-on-saturated-colour and grey-on-grey are the usual failures.
+- **Installer (`installer/`, shipped since v4.3.2; reworked in v4.5 — A9-01…07,
+  A9-10).** Releases are an Inno Setup wizard (`bud3eij.iss`) that lays down a
+  relocatable standalone CPython 3.11 plus the app source, then runs
+  `bootstrap.py`. See `installer/README.md` and `docs/DISTRIBUTION.md`.
+  - **Pip order (`plan_install`):**
+    1. **Core** (`base.txt`), so a failed torch download can't leave the app
+       without its GUI deps.
+    2. **"Downloaders"**: `pip install -U "yt-dlp[default,deno]"` on every run,
+       the only step without `-c constraints.txt`.
+    3. The **torch-free groups** (Vanguard), so a dropped multi-GB torch download
+       can't take them down too.
+    4. The **torch file**, only if Marquee or Sonara is selected.
+    5. The **torch groups**, constrained by the torch file as a second `-c`.
+
+    Every pip call gets `--no-cache-dir`, which avoids leaving ~2.5 GB of wheels
+    behind.
+  - **GPU mapping (`pick_torch`, `--torch auto|cpu|cuda|cu126|cu130`):** it reads
+    `nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader`,
+    and the GPU with the highest compute capability decides.
+    - cc ≥ 10.0 (Blackwell) → **cu130**, which needs driver ≥ **580**.
+    - Anything lower → **cu126**, which needs driver ≥ **527.41**.
+    - A driver below the floor, no nvidia-smi, or unparseable output → **cpu**,
+      with the reason printed and logged. When a GPU was found but its driver is
+      too old, the reason is repeated after "All set" and the window stays open
+      20 s.
+    - `cuda` forces a GPU build and skips the driver check.
+    - The WMI fallback is gone: without a compute capability there's no safe
+      choice.
+
+    The .iss GPU page offers Automatic (default) / CPU only / NVIDIA GPU, and
+    `--detect-gpu` prints the choice.
+  - **Logging and failure:**
+    - `--log FILE` rewrites `{app}\install.log` with bootstrap's own lines (python,
+      features, the torch decision, each step, the result), and pip appends its
+      verbose log (tens of MB is normal).
+    - On a non-zero exit the .iss sets `BootstrapOK` false. It shows a
+      `SuppressibleMsgBox` naming install.log, hides the "Launch" [Run] entry
+      (`Check: ComponentsInstalled`), rewrites the Finished text, and
+      `GetCustomSetupExitCode` returns 1, so `/SILENT` deployments see the
+      failure.
+  - **Components:** core / vanguard / **`ai`** ("PyTorch AI engine", the parent of
+    `ai\marquee` and `ai\sonara`, so torch's ~4.5 GB counts once). Each has an
+    `ExtraDiskSpaceRequired` from measured sizes. The `ai` figure omits ~2.5 GB of
+    temporary wheel space. Upgrade quirk: Custom-setup users from ≤ 4.4.0 see
+    Marquee/Sonara unchecked.
+  - **Uninstall:** `[UninstallDelete]` removes `{app}\python`, `_cache`,
+    `__pycache__` and `install.log`. `CurUninstallStepChanged(usPostUninstall)` asks
+    (interactive only, default **No**) whether to also delete `~/.bud3eij`,
+    `~/.u2net` and `%LOCALAPPDATA%\Bu D3eij`.
+  - The `.iss` `AppVersion` must equal `app.APP_VERSION` (test_installer checks it).
+  - Known rough edges: a requirements file missing from staging logs only "pip
+    exit code 1", and a Kepler card is told to update its driver, which can't
+    help. The wizard and uninstaller have **not** been run on a clean VM for
+    v4.5.0. ISCC compile only.
 
 ## Conventions & gotchas
 - Match the existing style: type hints, lazy converter imports, small focused
@@ -957,40 +1503,79 @@ still apply; only the file a function lives in changed.
   are parsed with `self.tk.splitlist(event.data)` (handles `{spaced paths}`).
 - **Office COM (rules tightened in v3.1):** both paths `pythoncom.CoInitialize()`
   on the worker thread. `_docx_to_pdf_word` drives Word **directly**:
-  `DisplayAlerts = 0`, `Documents.Open` → `SaveAs(FileFormat=17)` →
-  `doc.Close(0)` in a `finally`, `word.Quit()` in a `finally` — Word is
-  **multi-instance** COM, so Dispatch always creates our own instance and Quit
-  is safe. `_pptx_to_pdf_powerpoint` is the opposite case: **PowerPoint is
+  `DisplayAlerts = 0`, `Documents.Open(path, ConfirmConversions=False,
+  ReadOnly=True, AddToRecentFiles=False, PasswordDocument="\x01", Visible=False,
+  NoEncodingDialog=True)` → `SaveAs(FileFormat=17)` → `doc.Close(0)` in a
+  `finally`, `word.Quit()` in a `finally`, then the `doc`/`word` proxies are set to
+  `None` **before** `CoUninitialize`. **Why the Open args (v4.5, A6-19):** a dummy
+  password makes an encrypted file *fail fast* instead of hanging forever on an
+  invisible password prompt in the hidden instance (test_com_paths checks it fails
+  within 90 s with no WINWORD leak). `AddToRecentFiles=False` keeps every
+  conversion out of the user's Word Recent list. Word is **multi-instance** COM,
+  so Dispatch always creates our own instance and Quit is safe. `_pptx_to_pdf_powerpoint` is the opposite case: **PowerPoint is
   single-instance** COM — `Dispatch` attaches to a running PowerPoint and
   `Quit()` would close the user's open presentations — so it tries
   `GetActiveObject` first and only Quits when it `owned` (started) the
   instance. Preserve both patterns when touching these.
-- **Markdown converters:** `pdf_to_md` uses pymupdf4llm (rides on the bundled
-  PyMuPDF) and falls back to pdfplumber text; `docx_to_md` goes DOCX→HTML
+- **Markdown converters:** `pdf_to_md` uses pymupdf4llm (rides on PyMuPDF) and
+  falls back to `_pdf_text` (plain PyMuPDF text); `docx_to_md` goes DOCX→HTML
   (mammoth) → MD (markdownify); `pptx_to_md` builds MD by hand from python-pptx
   (`## ` per slide, bullets by paragraph level, tables via `_pptx_table_to_md`,
-  speaker notes). `md` is output-only — no `md` key in `CONVERSIONS`.
-- **ffmpeg-python:** use real ffmpeg flag names as kwargs (e.g. `{"b:a":"192k"}`,
-  not `audio_bitrate`); `vn=None` to drop video when extracting audio.
-- **Images:** flatten alpha to RGB for formats without transparency
-  (jpg/jpeg/bmp/gif); animated sources keep animation when the target supports
-  it (gif/webp/tiff/png, `save_all=True`).
-- **PyInstaller:** contrib hooks already cover pymupdf/fitz, pywin32,
-  tkinterdnd2, customtkinter, cv2, pdfminer, reportlab, etc. The 1.1 deps need
+  speaker notes, grouped shapes via `_iter_shapes`). `md` is output-only — no
+  `md` key in `CONVERSIONS`.
+- **External processes (ffmpeg, pip):** call them with `subprocess.run`, **real
+  ffmpeg flags as list items**, absolute paths, `stdin=DEVNULL`/`-nostdin`, and
+  `creationflags=CREATE_NO_WINDOW`. The installed app runs under `pythonw`, where
+  any console child pops its own console window. ffmpeg-python (last release 2019)
+  is gone; don't bring back a wrapper.
+- **Images:** open stills with `formats.open_image` (never a bare `Image.open` +
+  `convert`), and `flatten` before anything that needs RGB. For analysis tools that
+  must *see* light content on transparency, use `flatten(im, contrast_bg(im))`.
+  Animated sources keep animation when the target supports it
+  (gif/webp/tiff/png, `save_all=True`) and must not go through `open_image`.
+- **Torch device + memory:** never choose a device with a bare
+  `torch.cuda.is_available()`. Call **`bud3eij.device.pick_device()`** (v4.5,
+  A9-01). An RTX 50 on a cu126 build reports CUDA available but has no kernels,
+  so every op fails with "no kernel image is available". `pick_device` returns
+  `"cuda"` only when the GPU's capability is covered by
+  `torch.cuda.get_arch_list()` (a same-major `sm_XY` with equal-or-lower minor,
+  or a `compute_XY` PTX entry at or below the card) **and** a tiny CUDA op
+  succeeds. Any CUDA failure, including lazy init, gives a cached `"cpu"` plus a
+  one-time `[device]` stderr warning; CPU-only PCs stay silent. Torch is
+  imported lazily. Run inference under `torch.inference_mode()` and call
+  **`free_cuda()`** in a `finally` on CUDA (A7-06). `free_cuda(collect=True)` is
+  for `unload_models()`; it no-ops if torch was never imported. Use
+  `from_pretrained(dtype=…)`, not the deprecated `torch_dtype=`. A heavy tool
+  gets its device from **`hardware.require(tool)`** instead (it calls
+  `pick_device()` and enforces the RAM limit; see "Hardware gating").
+- **A new heavy AI tool:** measure its peak RAM/VRAM (GPU and CPU), add a
+  `hardware.NEEDS` entry, call `require()` where its model loads (re-raise
+  `ConversionError` before any catch-all), add it to `app.heavy_ai_tools()`, and
+  call `_hw_blocked()` in its start handler.
+- **Cancellation:** raise `formats.Cancelled` from a progress/cancel callback.
+  Any `except Exception` fallback (Lanczos, hdplay→play, a retry loop) must put
+  `except Cancelled: raise` (or `except ConversionError: raise`) **before** it.
+  The last cancel point must come before the output file is written, so a
+  cancelled job writes nothing.
+- **Text in Tk widgets:** never map Python string offsets onto Tk text indices
+  (they disagree on astral chars such as emoji). Insert tagged segments instead
+  (A4-03).
+- **PyInstaller (legacy build only):** contrib hooks already cover pymupdf/fitz, pywin32,
+  tkinterdnd2, customtkinter, cv2, etc. The 1.1 deps need
   explicit collectors in the build command: `--collect-all pptx mammoth
   markdownify bs4` (python-pptx ships a default template; markdownify→bs4 needs
   its submodules) and `--collect-submodules pymupdf4llm --hidden-import tabulate`.
   **yt-dlp** loads its ~1800 extractors lazily, so static analysis misses them —
   use `--collect-all yt_dlp` (this enlarges the exe but is required for downloads
-  to work). ffmpeg is NOT bundled (relies on the system install; yt-dlp mp3/mp4
-  both need it).
+  to work). ffmpeg is NOT bundled (`ensure_ffmpeg()` downloads it on demand;
+  yt-dlp mp3/mp4 both need it). The deno binary isn't collected either.
 - **pymupdf4llm + the `pymupdf.layout` trap (PDF→MD):** pymupdf4llm's
   `__init__` tries `import pymupdf.layout` and, if it succeeds, calls
   `pymupdf.layout.activate()` at **import time**. `pymupdf.layout` is a separate
   ~20 MB ONNX-model feature needing `onnxruntime`; when PyInstaller bundles its
   Python but not the models/runtime, `activate()` raises a *non-ImportError* and
   the whole `import pymupdf4llm` dies (PDF→MD then silently falls back to flat
-  pdfplumber text). Fix: `--exclude-module pymupdf.layout --exclude-module
+  `_pdf_text`). Fix: `--exclude-module pymupdf.layout --exclude-module
   onnxruntime --exclude-module rapidocr_onnxruntime` so the import cleanly
   `ImportError`s → classic text engine (which gives great Markdown and is what we
   want). `pdf_to_md` also calls `use_layout(False)` defensively and logs the
@@ -1004,14 +1589,19 @@ app.py            GUI (App + views) + Recent-history store + CLI + entry point;
                   re-exports the bud3eij functions for headless use
 bud3eij\          pure, GUI-free logic (importable/testable without the GUI):
   __init__.py
-  formats.py      format model, helpers, ConversionError
+  formats.py      format model, helpers, ConversionError + Cancelled, and the shared
+                  image helpers open_image / flatten / has_alpha / contrast_bg (v4.5)
+  device.py       pick_device + free_cuda - torch device choice that is safe on
+                  RTX 50 / broken CUDA, and CUDA cache release (v4.5)
+  hardware.py     scan / assess / require + NEEDS - the PC scan and the per-tool
+                  RAM / VRAM / disk limits that gate the heavy AI tools (v4.5)
   converters.py   convert_file + all document/image/AV converters
-  youtube.py      download_youtube (yt-dlp)
+  youtube.py      download_youtube + update_downloader (yt-dlp + deno)
   tiktok.py       download_tiktok - SnapTik-style no-watermark downloader
                   (tikwm resolver primary + yt-dlp fallback) (TikTok page, v4.4)
   ffmpeg.py       ensure_ffmpeg - on-demand static ffmpeg download (launch prep)
   background.py   remove_background + BG_MODELS (Marquee bg remover)
-  upscale.py      upscale_image + TARGETS (Marquee Real-ESRGAN upscaler)
+  upscale.py      upscale_image + TARGETS (Marquee upscaler, UltraSharp V2 via spandrel)
   vanguard.py     detect_ai_text + CONFIDENCE_TIERS (Vanguard AI text detector)
   ocr.py          extract_text (Vanguard Text Extraction, RapidOCR)
   fontid.py       identify_font + FONTID_FILES (Vanguard What's The Font)
@@ -1022,14 +1612,28 @@ bud3eij\          pure, GUI-free logic (importable/testable without the GUI):
   asciiart.py     image_to_ascii + save_ascii (Marquee ASCII Art, pure PIL/numpy, v4.3)
   features.py     feature-group availability detection (find_spec) for the
                   installer feature-gating — hides a nav section whose deps
-                  aren't installed (launch prep, 2026-06-15)
-requirements.txt  composes the per-feature requirements/ split (dev = everything)
-requirements/     per-feature dependency split (base/marquee/vanguard/sonara +
-                  torch-cpu/cuda) the installer composes — see requirements/README.md
+                  aren't installed (launch prep, 2026-06-15); Marquee per tool
+                  via marquee_tools() / bg_tiers() (v4.5)
+requirements.txt  dev "everything" install: -c constraints.txt + all groups
+requirements/     per-feature dependency split the installer composes — see
+                  requirements/README.md:
+  base.txt / marquee.txt / vanguard.txt / sonara.txt   feature groups
+  torch-cpu.txt / torch-cuda.txt (CUDA 12.6) / torch-cu130.txt (CUDA 13.0,
+                  RTX 50 / Blackwell, v4.5) - pinned +cpu/+cu126/+cu130 builds
+  constraints.txt the tested lock (pip -c), every installer step but yt-dlp (v4.5)
+installer\        the feature-selective installer: bootstrap.py (pip plan, GPU ->
+                  torch pick, --log), bud3eij.iss (Inno Setup), build.ps1 (stages
+                  the standalone Python + VC++ DLLs), test-sandbox.ps1 — see
+                  installer/README.md
 docs/DISTRIBUTION.md  the public-launch distribution architecture (installer-builds-env)
+docs/AUDIT_2026-12.md the Dec 2026 multi-agent audit (finding IDs A1-01 … A9-17)
+docs/OVERHAUL_PLAN.md the v5 plan (Phase 0 = the v4.5 hotfix, done; Phase 1 next)
+CHANGELOG.md      user-facing patch notes
 PHASES.md         public-launch phase tracker (companion to PROGRESS.md)
-THIRD_PARTY.md    third-party library + model license notices (incl. PyMuPDF AGPL,
-                  UltraSharp CC-BY-NC-SA); LICENSE is MIT; SYSTEM_REQUIREMENTS.md
+THIRD_PARTY.md    third-party library + model license notices (incl. PyMuPDF /
+                  pymupdf-layout AGPL, UltraSharp CC-BY-NC-SA on both tiers, the
+                  unclear Demucs weights licence); LICENSE is MIT;
+                  SYSTEM_REQUIREMENTS.md (GPU/driver matrix, installed sizes)
 README.md         user-facing docs
 CLAUDE.md         this file
 PROGRESS.md       running work log
@@ -1044,9 +1648,11 @@ assets\data\      rates_seed.json — bundled ECB currency snapshot (Nexus offli
 assets\LICENSES.md icon attributions; regenerate via tools\fetch_icons.py (dev)
 tools\fetch_icons.py  dev-only icon generator (Iconify -> PNG; not bundled)
 tests\            verification scripts (v3.1): test_headless.py,
-                  test_gui_smoke.py, test_com_paths.py — plain scripts, venv python
-Bu D3eij.spec     PyInstaller spec (regenerated by the build command)
-.venv\            Python 3.11 environment
-dist\Bu D3eij\    built standalone app (~250 MB; keep the folder together)
+                  test_gui_smoke.py, test_com_paths.py, test_installer.py —
+                  plain scripts, venv python
+Bu D3eij.spec     LEGACY PyInstaller spec (unused by releases; see Commands)
+.venv\            Python 3.11 venv, an overlay (--system-site-packages) on the
+                  installed app's standalone Python (v4.5)
+dist\Bu D3eij\    legacy PyInstaller output, if built (keep the folder together)
 ```
 `build\` (PyInstaller intermediates) is disposable and not kept.

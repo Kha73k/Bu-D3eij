@@ -22,7 +22,10 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from .formats import ConversionError, IMAGE_EXTS, unique_path
+from .device import free_cuda
+from .formats import (Cancelled, ConversionError, IMAGE_EXTS, flatten, has_alpha,
+                      open_image, unique_path)
+from .hardware import require
 
 # Target label -> exact output resolution (W, H).
 TARGETS: dict[str, tuple[int, int]] = {
@@ -61,18 +64,13 @@ _SR_MIN_GAIN = 1.25  # below this fit scale a full x4 SR pass isn't worth the
 _DOWNLOAD_TIMEOUT = 30  # socket timeout (s): a stalled download fails, not hangs
 
 _UPSCALE_SESSIONS: dict = {}  # tier -> loaded spandrel model (loaded once each)
+_SAVE_FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
 
 
 def unload_models() -> None:
     """Drop all cached upscaler models so their (GPU) memory can be reclaimed."""
     _UPSCALE_SESSIONS.clear()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001 - freeing memory must never raise
-        pass
+    free_cuda(collect=True)
 
 
 def _sha256(path: Path) -> str:
@@ -114,16 +112,14 @@ def _ensure_model(tier: str) -> Path:
     return dest
 
 
-def _session(tier: str):
-    """Return the loaded spandrel model for `tier` (cached; CUDA if available)."""
+def _session(tier: str, device: str):
+    """Return the loaded spandrel model for `tier` (cached) on `device`."""
     sess = _UPSCALE_SESSIONS.get(tier)
     if sess is None:
-        import torch  # lazy: heavy
-        from spandrel import ModelLoader
+        from spandrel import ModelLoader  # lazy: heavy (torch)
 
         path = _ensure_model(tier)
         desc = ModelLoader().load_from_file(str(path))
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         sess = desc.model.eval().to(device)
         sess._bud3eij_device = device  # remembered for _run_tile
         _UPSCALE_SESSIONS[tier] = sess
@@ -137,7 +133,7 @@ def _run_tile(session, tile):
 
     device = getattr(session, "_bud3eij_device", "cpu")
     x = torch.from_numpy(tile.transpose(2, 0, 1)[None, ...].copy()).to(device)
-    with torch.no_grad():
+    with torch.inference_mode():
         y = session(x)
     out = y[0].clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy()
     return np.ascontiguousarray(out)
@@ -175,14 +171,15 @@ def _sr_x4(session, img, on_tile=None):
 
 def _fit_letterbox(img, target_w: int, target_h: int):
     """Fit `img` (PIL) into target W x H preserving aspect ratio, padding with
-    black bars (letterbox). Output is always exactly target_w x target_h."""
+    black bars (letterbox; transparent bars for an alpha "L" channel). Output is
+    always exactly target_w x target_h."""
     from PIL import Image
 
     w, h = img.size
     scale = min(target_w / w, target_h / h)
     nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
     resized = img.resize((nw, nh), Image.LANCZOS)
-    canvas = Image.new("RGB", (target_w, target_h), (0, 0, 0))
+    canvas = Image.new(img.mode, (target_w, target_h), 0)
     canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
     return canvas
 
@@ -207,16 +204,20 @@ def upscale_image(src, out_path=None, target: str = DEFAULT_TARGET,
 
     `target` is a key of `TARGETS` (1080p / 2K / 4K). `model` is an upscaler tier
     in `UPSCALE_MODELS` (Fast = UltraSharp V2 Lite, Max = UltraSharp V2). The
-    image is super-resolved on the GPU when available (enough x4 passes to exceed
-    the fitted size), then Lanczos-fit to exactly W x H — `fit="letterbox"` pads with bars,
-    `fit="crop"` fills the frame and trims the overflow. Output defaults to PNG
-    (lossless); a chosen .jpg/.webp extension is honoured. With `overwrite` an
-    explicitly chosen `out_path` is replaced (the GUI's save dialog already
-    confirmed it); auto-named outputs never clobber a file.
+    image is super-resolved on the GPU when available (x4 passes while the
+    remaining gain exceeds `_SR_MIN_GAIN`), then Lanczos-fit to exactly W x H —
+    `fit="letterbox"` pads with bars, `fit="crop"` fills the frame and trims the
+    overflow. Output defaults to PNG (lossless); a chosen .jpg/.webp extension is
+    honoured. Transparency is kept for PNG/WebP (the alpha channel is resized
+    separately) and flattened onto white for JPEG. With `overwrite` an explicitly
+    chosen `out_path` is replaced (the GUI's save dialog already confirmed it);
+    auto-named or suffix-rewritten outputs never clobber a file.
 
     `progress`, if given, is called with a float in [0, 1] as the work proceeds (one
-    update per processed tile, ending at 1.0) so a GUI can show a real filling bar.
-    It is invoked on the calling thread — marshal back to the UI thread yourself.
+    update per processed tile, ending at 1.0 just before the file is written) so a
+    GUI can show a real filling bar. It is invoked on the calling thread — marshal
+    back to the UI thread yourself. Raising `formats.Cancelled` from it aborts the
+    job: nothing is saved and the Lanczos fallback is not used.
     """
     from PIL import Image
     import numpy as np
@@ -233,59 +234,79 @@ def upscale_image(src, out_path=None, target: str = DEFAULT_TARGET,
         fit = "letterbox"
     target_w, target_h = TARGETS[target]
 
-    with Image.open(src) as im:
-        img = im.convert("RGB")
-        w, h = img.size
-        # Crop must *cover* the target, letterbox must *fit inside* it.
-        ratios = (target_w / w, target_h / h)
-        fit_scale = max(ratios) if fit == "crop" else min(ratios)
-
-        big = img
-        # Below _SR_MIN_GAIN a full x4 SR pass (then a Lanczos *down*scale) costs
-        # minutes of CPU and up to GBs of RAM for a near-identical result.
-        if fit_scale > _SR_MIN_GAIN:  # input is meaningfully smaller -> super-resolve
-            # Plan the passes up front so progress is a real fraction: each x4 pass
-            # tiles the (4x-growing) image; sum every tile we'll process.
-            total_tiles, pw, ph, factor, planned = 0, w, h, 1, 0
-            while factor < fit_scale and planned < _MAX_PASSES:
-                total_tiles += math.ceil(ph / _TILE) * math.ceil(pw / _TILE)
-                pw, ph, factor, planned = pw * _SCALE, ph * _SCALE, factor * _SCALE, planned + 1
-            total_tiles = max(1, total_tiles)
-            done = 0
-
-            def _tick():
-                nonlocal done
-                done += 1
-                if progress:
-                    progress(min(0.97, done / total_tiles * 0.97))  # reserve tail for fit/save
-
-            try:
-                session = _session(model)
-                arr = np.asarray(img, dtype=np.float32) / 255.0
-                factor = 1
-                passes = 0
-                while factor < fit_scale and passes < _MAX_PASSES:
-                    arr = _sr_x4(session, arr, on_tile=_tick)
-                    factor *= _SCALE
-                    passes += 1
-                big = Image.fromarray((np.clip(arr, 0.0, 1.0) * 255.0 + 0.5).astype("uint8"))
-            except Exception as exc:  # noqa: BLE001 - degrade to Lanczos, never hard-fail
-                print(f"[upscale] AI model unavailable, using Lanczos fallback: {exc!r}",
-                      file=sys.stderr)
-                big = img  # _fit_letterbox will Lanczos-enlarge to the fitted size
-
-        fitter = _fit_crop if fit == "crop" else _fit_letterbox
-        result = fitter(big, target_w, target_h)
-
     out = Path(out_path) if out_path else src.with_name(f"{src.stem}_{target}.png")
-    suffix = out.suffix.lower()
-    if suffix not in (".png", ".jpg", ".jpeg", ".webp"):
+    rewritten = out.suffix.lower() not in _SAVE_FORMATS
+    if rewritten:
         out = out.with_suffix(".png")
-        suffix = ".png"
-    if not (overwrite and out_path):
-        out = unique_path(out)  # auto-named output never clobbers a file
-    fmt = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}[suffix]
-    result.save(out, fmt)
+    suffix = out.suffix.lower()
+
+    im = open_image(src)
+    alpha = None
+    if has_alpha(im) and suffix in (".png", ".webp"):
+        rgba = im.convert("RGBA")
+        img, alpha = rgba.convert("RGB"), rgba.getchannel("A")
+    else:
+        img = flatten(im)
+    w, h = img.size
+    # Crop must *cover* the target, letterbox must *fit inside* it.
+    ratios = (target_w / w, target_h / h)
+    fit_scale = max(ratios) if fit == "crop" else min(ratios)
+
+    big = img
+    # A x4 pass is only run while the remaining gain exceeds _SR_MIN_GAIN: below
+    # that, SR (then a Lanczos *down*scale) costs minutes of CPU and GBs of RAM
+    # for a near-identical result.
+    if fit_scale > _SR_MIN_GAIN:  # input is meaningfully smaller -> super-resolve
+        # Plan the passes up front so progress is a real fraction: each x4 pass
+        # tiles the (4x-growing) image; sum every tile we'll process.
+        total_tiles, pw, ph, factor, planned = 0, w, h, 1, 0
+        while fit_scale / factor > _SR_MIN_GAIN and planned < _MAX_PASSES:
+            total_tiles += math.ceil(ph / _TILE) * math.ceil(pw / _TILE)
+            pw, ph, factor, planned = pw * _SCALE, ph * _SCALE, factor * _SCALE, planned + 1
+        total_tiles = max(1, total_tiles)
+        done = 0
+
+        def _tick():
+            nonlocal done
+            done += 1
+            if progress:
+                progress(min(0.97, done / total_tiles * 0.97))  # reserve tail for fit/save
+
+        # This PC's limits: refuse (not a silent Lanczos fallback) if it can't run.
+        device = require(f"upscale_{model.lower()}")
+        session = None
+        try:
+            session = _session(model, device)
+            arr = np.asarray(img, dtype=np.float32) / 255.0
+            factor = 1
+            passes = 0
+            while fit_scale / factor > _SR_MIN_GAIN and passes < _MAX_PASSES:
+                arr = _sr_x4(session, arr, on_tile=_tick)
+                factor *= _SCALE
+                passes += 1
+            arr *= 255.0  # _run_tile already clamped to [0, 1]
+            arr += 0.5
+            big = Image.fromarray(arr.astype(np.uint8))
+            del arr
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - degrade to Lanczos, never hard-fail
+            print(f"[upscale] AI model unavailable, using Lanczos fallback: {exc!r}",
+                  file=sys.stderr)
+            big = img  # _fit_letterbox will Lanczos-enlarge to the fitted size
+        finally:
+            if getattr(session, "_bud3eij_device", None) == "cuda":
+                free_cuda()
+
+    fitter = _fit_crop if fit == "crop" else _fit_letterbox
+    result = fitter(big, target_w, target_h)
+    if alpha is not None:
+        result.putalpha(fitter(alpha.resize(big.size, Image.LANCZOS), target_w, target_h))
+
     if progress:
-        progress(1.0)
+        progress(1.0)  # last chance to cancel: nothing has been written yet
+    # Only the exact path the dialog confirmed may be replaced.
+    if rewritten or not (overwrite and out_path):
+        out = unique_path(out)
+    result.save(out, _SAVE_FORMATS[suffix])
     return out

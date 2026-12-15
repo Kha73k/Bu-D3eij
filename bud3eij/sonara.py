@@ -23,7 +23,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .formats import ConversionError, unique_path
+from .device import free_cuda
+from .formats import Cancelled, ConversionError, unique_path
+from .hardware import explain, require
 
 MODEL_NAME = "htdemucs_ft"
 STEMS = ("vocals", "drums", "bass", "other")
@@ -36,6 +38,8 @@ _TORCH_HOME = Path.home() / ".bud3eij" / "models" / "torch"
 os.environ.setdefault("TORCH_HOME", str(_TORCH_HOME))
 
 _MODEL = None  # cached BagOfModels (loaded once; ~1 GB RAM / VRAM while resident)
+_SR = 44100      # htdemucs_ft's rate + channels: the audio is decoded to this
+_CHANNELS = 2    # before the model loads, so a bad file fails fast
 
 
 def model_is_cached() -> bool:
@@ -48,13 +52,7 @@ def unload_models() -> None:
     """Drop the cached Demucs model and free CUDA memory."""
     global _MODEL
     _MODEL = None
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001 - freeing memory must never raise
-        pass
+    free_cuda(collect=True)
 
 
 def _get_model():
@@ -67,39 +65,39 @@ def _get_model():
     return _MODEL
 
 
-def _load_audio(src: Path, model):
-    """Decode `src` to a (channels, samples) float32 tensor at the model rate.
+def _load_audio(src: Path):
+    """Decode `src`'s first audio stream to a (channels, samples) float32 ndarray.
 
-    Mirrors demucs' own load_track (ffmpeg first, torchaudio fallback) but
-    raises ConversionError instead of sys.exit'ing the process.
+    Runs the ffmpeg binary directly (no console window under pythonw): `-ac 2`
+    is ffmpeg's proper surround downmix (a 5.1 track keeps its centre/dialogue
+    channel), `-ar` resamples to the model rate. Raises ConversionError with
+    ffmpeg's own error text.
     """
+    import shutil
     import subprocess
 
-    from demucs.audio import AudioFile, convert_audio
+    import numpy as np
 
-    errors = []
-    try:  # best-effort ffmpeg on PATH (download on demand); torchaudio is the fallback
-        from .ffmpeg import ensure_ffmpeg
+    from .ffmpeg import ensure_ffmpeg
 
-        ensure_ffmpeg()
-    except Exception:  # noqa: BLE001
-        pass
+    exe = shutil.which("ffmpeg", path=ensure_ffmpeg()) or "ffmpeg"
+    cmd = [exe, "-v", "error", "-nostdin", "-i", str(src), "-map", "0:a:0",
+           "-ac", str(_CHANNELS), "-ar", str(_SR), "-f", "f32le", "-"]
     try:
-        return AudioFile(src).read(streams=0, samplerate=model.samplerate,
-                                   channels=model.audio_channels)
-    except FileNotFoundError:
-        errors.append("ffmpeg is not installed or not on PATH")
-    except subprocess.CalledProcessError:
-        errors.append("ffmpeg could not read the file")
-    try:
-        import torchaudio
-
-        wav, sr = torchaudio.load(str(src))
-        return convert_audio(wav, sr, model.samplerate, model.audio_channels)
-    except Exception as exc:  # noqa: BLE001 - report both backends' failures
-        errors.append(f"torchaudio: {exc}")
-    raise ConversionError(
-        f"Could not decode {src.name} ({'; '.join(errors)}).")
+        proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        raise ConversionError(f"Could not run ffmpeg: {exc}") from exc
+    err = proc.stderr.decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        if "matches no streams" in err:
+            raise ConversionError(f"{src.name} has no audio track.")
+        tail = " ".join(err.splitlines()[-3:])[-400:] or f"exit code {proc.returncode}"
+        raise ConversionError(f"Could not decode {src.name}: {tail}")
+    data = np.frombuffer(proc.stdout, dtype="<f4")
+    if data.size < _CHANNELS:
+        raise ConversionError(f"{src.name} has no audio to split.")
+    return data[:data.size - data.size % _CHANNELS].reshape(-1, _CHANNELS).T.copy()
 
 
 class _CountingPool:
@@ -117,15 +115,18 @@ class _CountingPool:
             self._pool, self._func, self._args, self._kwargs = pool, func, args, kwargs
 
         def result(self):
+            if self._pool.cancel and self._pool.cancel():
+                raise Cancelled("Cancelled")
             out = self._func(*self._args, **self._kwargs)
             self._pool.done += 1
             self._pool._report()
             return out
 
-    def __init__(self, on_progress=None):
+    def __init__(self, on_progress=None, cancel=None):
         self.submitted = 0
         self.done = 0
         self._on_progress = on_progress
+        self.cancel = cancel
 
     def submit(self, func, /, *args, **kwargs):
         self.submitted += 1
@@ -136,14 +137,16 @@ class _CountingPool:
             self._on_progress(min(1.0, self.done / self.submitted))
 
 
-def split_stems(src, progress=None) -> dict:
+def split_stems(src, progress=None, cancel=None) -> dict:
     """Split an audio file into the four Demucs stems; return a result dict.
 
     Returns ``{"stems": {name: float32 ndarray (samples, 2)}, "samplerate":
     int, "duration": float (seconds), "model": MODEL_NAME, "device": str}``.
     `progress(frac)` (0..1) is called from the worker thread as segments
-    finish. Like the other AI tools this sits outside `convert_file`/
-    `CONVERSIONS` — the caller decides which stems to save via `save_stem`.
+    finish. `cancel` is a zero-arg callable; once it returns True the split
+    raises `formats.Cancelled` within about one segment (~8 s of audio). Like
+    the other AI tools this sits outside `convert_file`/`CONVERSIONS` — the
+    caller decides which stems to save via `save_stem`.
     """
     src = Path(src)
     ext = src.suffix.lower().lstrip(".")
@@ -152,44 +155,59 @@ def split_stems(src, progress=None) -> dict:
     if not src.is_file():
         raise ConversionError(f"File not found: {src}")
 
+    def check_cancel():
+        if cancel and cancel():
+            raise Cancelled("Cancelled")
+
+    wav_np = _load_audio(src)  # decode first: a bad file fails before the model loads
+    check_cancel()
+    device = None
     try:
         import torch
         from demucs.apply import apply_model
 
+        # Before the model loads. RAM grows ~0.35 GB per minute of audio; the
+        # NEEDS entry covers a 10-minute song (measured: 2.0 GB at 1 min, 3.0 at 4).
+        minutes = wav_np.shape[1] / _SR / 60
+        device = require("sonara", extra_gb=max(0.0, minutes - 10) * 0.35)
         model = _get_model()
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if model.samplerate != _SR or model.audio_channels != _CHANNELS:
+            raise ConversionError(f"Unexpected {MODEL_NAME} format "
+                                  f"({model.samplerate} Hz, {model.audio_channels} ch).")
+        check_cancel()
 
-        wav = _load_audio(src, model)
-        # demucs normalizes the mixture and de-normalizes the estimates.
-        ref = wav.mean(0)
-        norm = (wav - ref.mean()) / (ref.std() + 1e-8)
+        wav = torch.from_numpy(wav_np)
+        del wav_np
+        with torch.inference_mode():  # no autograd bookkeeping anywhere below
+            # demucs normalizes the mixture and de-normalizes the estimates.
+            ref = wav.mean(0)
+            norm = (wav - ref.mean()) / (ref.std() + 1e-8)
 
-        # Drive the bag ourselves (instead of one apply_model(bag) call) so a
-        # counting pool per submodel gives a real 0..1 progress fraction.
-        submodels = list(zip(model.models, model.weights))
-        estimates = None
-        totals = [0.0] * len(model.sources)
-        for idx, (sub, weights) in enumerate(submodels):
-            def on_pool(frac, _idx=idx):
-                if progress:
-                    progress((_idx + frac) / len(submodels))
+            # Drive the bag ourselves (instead of one apply_model(bag) call) so a
+            # counting pool per submodel gives a real 0..1 progress fraction.
+            submodels = list(zip(model.models, model.weights))
+            estimates = None
+            totals = [0.0] * len(model.sources)
+            for idx, (sub, weights) in enumerate(submodels):
+                def on_pool(frac, _idx=idx):
+                    if progress:
+                        progress((_idx + frac) / len(submodels))
 
-            pool = _CountingPool(on_pool)
-            with torch.no_grad():
+                pool = _CountingPool(on_pool, cancel)
                 out = apply_model(sub, norm[None], device=device, shifts=1,
                                   split=True, overlap=0.25, pool=pool)
-            for k, w in enumerate(weights):
-                out[:, k, :, :] *= w
-                totals[k] += w
-            estimates = out if estimates is None else estimates + out
-            del out
-        for k, total in enumerate(totals):
-            estimates[:, k, :, :] /= total
+                for k, w in enumerate(weights):
+                    out[:, k, :, :] *= w
+                    totals[k] += w
+                estimates = out if estimates is None else estimates + out
+                del out
+            for k, total in enumerate(totals):
+                estimates[:, k, :, :] /= total
 
-        stems = {}
-        for name, tensor in zip(model.sources, estimates[0]):
-            denorm = tensor * ref.std() + ref.mean()
-            stems[name] = denorm.cpu().numpy().T.astype("float32", copy=False)
+            stems = {}
+            for name, tensor in zip(model.sources, estimates[0]):
+                denorm = tensor * ref.std() + ref.mean()
+                stems[name] = denorm.cpu().numpy().T.astype("float32", copy=False)
         samples = next(iter(stems.values())).shape[0]
         return {
             "stems": {name: stems[name] for name in STEMS},  # fixed UI order
@@ -198,10 +216,13 @@ def split_stems(src, progress=None) -> dict:
             "model": MODEL_NAME,
             "device": device,
         }
-    except ConversionError:
+    except ConversionError:  # incl. Cancelled
         raise
     except Exception as exc:  # noqa: BLE001
-        raise ConversionError(f"Stem splitting failed: {exc}") from exc
+        raise ConversionError(f"Stem splitting failed: {explain(exc)}") from exc
+    finally:
+        if device == "cuda":
+            free_cuda()
 
 
 def save_stem(stem_array, samplerate: int, out_path, overwrite: bool = False) -> Path:
@@ -216,9 +237,10 @@ def save_stem(stem_array, samplerate: int, out_path, overwrite: bool = False) ->
     import numpy as np
 
     out = Path(out_path)
-    if out.suffix.lower() not in (".wav", ".mp3"):
+    rewritten = out.suffix.lower() not in (".wav", ".mp3")
+    if rewritten:
         out = out.with_suffix(".wav")
-    if not overwrite:
+    if rewritten or not overwrite:  # only the exact confirmed path may be replaced
         out = unique_path(out)
     data = np.asarray(stem_array, dtype="float32")
     peak = float(np.abs(data).max()) if data.size else 0.0

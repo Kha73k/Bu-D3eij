@@ -1,16 +1,20 @@
 # ---------------------------------------------------------------------------
-# Bu D3eij — DEV "everything" install (all features).
+# Bu D3eij — DEV "everything" install (all features), pinned to the tested stack
+# via requirements/constraints.txt.
 #
 # The feature-selective installer composes per-feature subsets from requirements/
 # instead of using this file — see requirements/README.md and docs/DISTRIBUTION.md.
 #
-# PyTorch is installed from the PyTorch index (NOT plain PyPI). Install ONE torch
-# group FIRST, so demucs/spandrel resolve against it:
-#   pip install -r requirements/torch-cpu.txt      # default
-#   pip install -r requirements/torch-cuda.txt     # NVIDIA GPU (cu126)
-# Then this file:
-#   pip install -r requirements.txt
+# PyTorch comes from the PyTorch index (the torch-*.txt files add it). Install ONE
+# torch build FIRST, then this file with the same torch file as a constraint so no
+# group can swap the build:
+#   pip install -r requirements/torch-cpu.txt   -c requirements/constraints.txt
+#   pip install -r requirements.txt             -c requirements/torch-cpu.txt
+# GPU builds: torch-cuda.txt (CUDA 12.6, GTX 900..RTX 40) or torch-cu130.txt
+# (CUDA 13.0, RTX 50 / Blackwell). Then keep yt-dlp current:
+#   pip install -U "yt-dlp[default,deno]"
 # ---------------------------------------------------------------------------
+-c requirements/constraints.txt
 -r requirements/base.txt
 -r requirements/marquee.txt
 -r requirements/vanguard.txt

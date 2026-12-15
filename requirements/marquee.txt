@@ -1,9 +1,10 @@
-# Marquee — image tools (Background Remover, Upscaler, Image → Prompt, ASCII Art).
+# Marquee — image tools (Background Remover, Upscaler, Image → Prompt; ASCII Art is Core).
 # Background Remover Flash/Mid use rembg+onnxruntime (no torch); Upscaler,
 # BiRefNet "Omega", and Image → Prompt need PyTorch.
 #
-# ALSO install a torch group (CPU default / CUDA optional):
-#   pip install -r requirements/torch-cpu.txt      (or torch-cuda.txt)
+# ALSO needs one PyTorch build, installed before this group:
+#   installer: picked automatically; dev: see requirements.txt (torch-cpu.txt,
+#   torch-cuda.txt for CUDA 12.6, torch-cu130.txt for RTX 50 / Blackwell)
 rembg>=2.0.50
 onnxruntime>=1.16
 spandrel>=0.4

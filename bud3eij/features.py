@@ -28,10 +28,25 @@ FEATURE_SENTINELS: dict[str, tuple[str, ...]] = {
 
 # Nav-section label -> feature group. Sections not listed here are Core (the File
 # Converter, Recent, Batch, YouTube, Nexus, Tools, Home) and are always available.
+# Marquee is gated per TOOL instead (see below), so it isn't listed here.
 SECTION_FEATURE: dict[str, str] = {
-    "Marquee": "marquee",
     "Vanguard": "vanguard",
     "Sonara": "sonara",
+}
+
+# Marquee tools are gated one by one: ASCII Art needs only Core (Pillow/numpy), so
+# a Core-only install still gets it. The Background Remover shows when any of its
+# quality tiers is available. Keys are the GUI's labels, in switcher order.
+BG_TIER_SENTINELS: dict[str, tuple[str, ...]] = {
+    "Flash": ("rembg", "onnxruntime"),
+    "Mid": ("rembg", "onnxruntime"),
+    # remove_background imports rembg on every tier, so Omega needs it too.
+    "Omega": ("rembg", "transformers", "torch"),
+}
+MARQUEE_TOOL_SENTINELS: dict[str, tuple[str, ...]] = {
+    "Upscaler": ("spandrel", "torch"),
+    "Image → Prompt": ("transformers", "torch"),
+    "ASCII Art": ("PIL", "numpy"),
 }
 
 
@@ -54,8 +69,26 @@ def feature_available(group: str) -> bool:
     return all(_installed(m) for m in sentinels)
 
 
+def bg_tiers() -> list[str]:
+    """Background Remover quality tiers whose dependencies are installed."""
+    return [t for t, mods in BG_TIER_SENTINELS.items()
+            if all(_installed(m) for m in mods)]
+
+
+def marquee_tools() -> list[str]:
+    """Marquee tools whose dependencies are installed, in switcher order."""
+    tools = ["Background Remover"] if bg_tiers() else []
+    return tools + [t for t, mods in MARQUEE_TOOL_SENTINELS.items()
+                    if all(_installed(m) for m in mods)]
+
+
 def section_available(section: str) -> bool:
-    """True if a nav section's feature group is installed (Core -> always True)."""
+    """True if a nav section's feature group is installed (Core -> always True).
+
+    Marquee counts as available when any one of its tools is.
+    """
+    if section == "Marquee":
+        return bool(marquee_tools())
     return feature_available(SECTION_FEATURE.get(section, ""))
 
 

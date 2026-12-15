@@ -18,7 +18,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .formats import ConversionError, IMAGE_EXTS
+from .device import free_cuda
+from .formats import ConversionError, IMAGE_EXTS, contrast_bg, flatten, open_image
+from .hardware import explain, require
 
 QWEN_REPO = "Qwen/Qwen2-VL-2B-Instruct"
 QWEN_REVISION = "895c3a49bc3fa70a340399125c650a463535e71c"  # pinned main
@@ -42,6 +44,8 @@ DEFAULT_PROMPT_MODE = "Detailed"
 _MAX_PIXELS = 1024 * 28 * 28
 _MIN_PIXELS = 256 * 28 * 28
 
+_HF_HOME = Path.home() / ".bud3eij" / "models" / "hf"
+
 # Loaded once and cached (model, processor, device).
 _MODEL = None
 _PROCESSOR = None
@@ -54,27 +58,28 @@ def unload_models() -> None:
     _MODEL = None
     _PROCESSOR = None
     _DEVICE = None
-    try:
-        import torch
+    free_cuda(collect=True)
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001 - freeing memory must never raise
-        pass
+
+def model_is_cached() -> bool:
+    """True once the pinned Qwen2-VL weights are on disk (no ~4.4 GB download)."""
+    snap = (Path(os.environ.get("HF_HOME", str(_HF_HOME))) / "hub" /
+            f"models--{QWEN_REPO.replace('/', '--')}" / "snapshots" / QWEN_REVISION)
+    return len(list(snap.glob("model-*.safetensors"))) >= 2
 
 
 def _load():
     """Load (once) Qwen2-VL-2B onto the GPU/CPU; return (model, processor, device)."""
     global _MODEL, _PROCESSOR, _DEVICE
     if _MODEL is None:
-        os.environ.setdefault("HF_HOME", str(Path.home() / ".bud3eij" / "models" / "hf"))
+        device = require("imageprompt", cached=model_is_cached())
+        os.environ.setdefault("HF_HOME", str(_HF_HOME))
         import torch
         from transformers import AutoProcessor, Qwen2VLForConditionalGeneration  # lazy
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
         model = Qwen2VLForConditionalGeneration.from_pretrained(
-            QWEN_REPO, revision=QWEN_REVISION, torch_dtype=dtype,
+            QWEN_REPO, revision=QWEN_REVISION, dtype=dtype,
             attn_implementation="sdpa",
         )
         processor = AutoProcessor.from_pretrained(
@@ -93,8 +98,6 @@ def image_to_prompt(src, mode: str = DEFAULT_PROMPT_MODE, progress=None) -> str:
     image. Like the other Marquee tools this lives outside `convert_file`; it
     produces text (copied to the clipboard), not a file.
     """
-    from PIL import Image
-
     src = Path(src)
     ext = src.suffix.lower().lstrip(".")
     if ext not in IMAGE_EXTS:
@@ -104,30 +107,37 @@ def image_to_prompt(src, mode: str = DEFAULT_PROMPT_MODE, progress=None) -> str:
     if progress:
         progress(0.1)
 
+    device = None
     try:
         import torch
 
+        image = open_image(src)
+        image = flatten(image, contrast_bg(image))  # upright; contrasting bg
         model, processor, device = _load()
-        with Image.open(src) as im:
-            image = im.convert("RGB")
-            messages = [{
-                "role": "user",
-                "content": [{"type": "image"}, {"type": "text", "text": instruction}],
-            }]
-            text = processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True)
-            inputs = processor(text=[text], images=[image], padding=True,
-                               return_tensors="pt").to(device)
-            with torch.no_grad():
-                generated = model.generate(**inputs, max_new_tokens=512,
-                                           do_sample=False)
-            trimmed = [out[len(inp):] for inp, out in
-                       zip(inputs.input_ids, generated)]
-            decoded = processor.batch_decode(
-                trimmed, skip_special_tokens=True,
-                clean_up_tokenization_spaces=False)[0]
+        messages = [{
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": instruction}],
+        }]
+        text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[text], images=[image], padding=True,
+                           return_tensors="pt").to(device)
+        with torch.inference_mode():
+            generated = model.generate(**inputs, max_new_tokens=512,
+                                       do_sample=False)
+        trimmed = [out[len(inp):] for inp, out in
+                   zip(inputs.input_ids, generated)]
+        decoded = processor.batch_decode(
+            trimmed, skip_special_tokens=True,
+            clean_up_tokenization_spaces=False)[0]
+        del inputs, generated, trimmed
+    except ConversionError:  # incl. "this PC can't run Image -> Prompt"
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise ConversionError(f"Image description failed: {exc}") from exc
+        raise ConversionError(f"Image description failed: {explain(exc)}") from exc
+    finally:
+        if device == "cuda":
+            free_cuda()
 
     if progress:
         progress(1.0)
